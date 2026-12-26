@@ -3551,6 +3551,32 @@ mod tests {
         }));
     }
 
+    /// The step van's seat backs stop shots only where a seat is drawn
+    /// (#834). From the cargo doors, a shot beside or over a headrest
+    /// clears the seats; the headrest and the back still stop one.
+    #[test]
+    fn embassy_step_van_seats_leave_the_air_round_the_headrests_open() {
+        let range = fixture(Level::Embassy).to_range(Level::Embassy).unwrap();
+        let org = Vec3::new(26.75, 0., -13.6);
+        let eye = Vec3::new(27.36, 1.6, -15.92);
+        let shot = |x: f32, y: f32| {
+            let seat = org + Vec3::new(x, y, 0.45);
+            range.ray(eye, (seat - eye).normalize(), 8.)
+        };
+        for side in [-1., 1.] {
+            for (x, y) in [(0.64, 1.55), (0.22, 1.55), (0.426, 1.65)] {
+                let hit = shot(side * x, y);
+                let past = hit.is_none_or(|h| h.point.z > org.z + 1.7);
+                assert!(past, "{side} {x} {y}: {hit:?}");
+            }
+            for y in [1.2, 1.54] {
+                let hit = shot(side * 0.426, y).unwrap();
+                assert_eq!(hit.name, "wood", "{side} {y}");
+                assert!((hit.point.z - org.z - 0.4).abs() < 0.05, "{hit:?}");
+            }
+        }
+    }
+
     /// The East Alley step van (#645, #742) faces the engine. A player
     /// can peek across the cab and shoot through the breakable windscreen.
     #[test]
