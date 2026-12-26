@@ -473,6 +473,8 @@ pub struct SceneryData {
 #[serde(rename_all = "snake_case")]
 pub enum Shape {
     Box,
+    Cone,
+    Wedge,
     Cylinder,
     RoundedCylinder,
     Half {

@@ -165,6 +165,7 @@ pub(in super::super) struct Studio {
     dir: Option<PathBuf>,
     profiles: Vec<String>,
     profile: usize,
+    preferred_claude: Option<bool>,
     poll: Instant,
     pending: Option<(Instant, Option<u64>)>,
     online: bool,
@@ -197,6 +198,7 @@ impl Default for Studio {
                 .and_then(|v| serde_json::from_str(&v).ok())
                 .unwrap_or_default(),
             profile: 0,
+            preferred_claude: None,
             poll: Instant::now(),
             pending: None,
             online: false,
@@ -290,7 +292,7 @@ impl Studio {
                     format!("Change {} details", patch.decorations.len())
                 };
             } else if !patch.parts.is_empty() {
-                label = "Add details".into()
+                label = format!("Add {} parts", patch.parts.len())
             } else if let Some(kind) = &patch.material {
                 label = format!("Wall #{surface} / {kind}");
             } else if let Some(height) = patch.height_m {
@@ -701,6 +703,21 @@ pub(in super::super) fn update(
     time: Res<Time<Real>>,
 ) {
     use KeyCode::*;
+    let agent = menus.0.agent;
+    // Keep an F7 override until the saved default changes. Never route a
+    // pending instruction to a different provider.
+    if studio.preferred_claude != Some(agent.claude)
+        && studio.pending.is_none()
+        && studio.brief.is_empty()
+        && studio.preview.is_none()
+    {
+        studio.preferred_claude = Some(agent.claude);
+        if studio.profiles == ["Codex", "Claude"] && studio.profile != usize::from(agent.claude) {
+            studio.profile = usize::from(agent.claude);
+            studio.ticket += 1;
+            studio.conversation.clear();
+        }
+    }
     let allowed = link.as_deref().is_none_or(Client::editing);
     if studio.online != link.is_some() || !allowed && (editor.designing || studio.detached) {
         studio.reset_history();
@@ -1164,7 +1181,7 @@ pub(in super::super) fn update(
                 });
                 let mut result = json!({
                    "selection":studio.ticket, "conversation":studio.conversation, "timeline":{"steps":studio.log,"cursor":studio.cursor},
-                   "preview":preview, "pose":studio.pose, "profile":studio.profile,
+                   "preview":preview, "pose":studio.pose, "profile":studio.profile,"auto_apply":!agent.review,
                    "index":studio.target, "solid":studio.target.and_then(|i|s.file.solids.get(i)), "brief":studio.brief
                 });
                 if r.op == "nearby"
@@ -1642,6 +1659,15 @@ mod tests {
         let trunk = map.ray(vec3(9., 1.55, -10.), Vec3::NEG_Z, 20.).unwrap();
         assert_eq!(trunk.name, "trunk");
         let ground = map.ray(vec3(0., 1.55, 0.), Vec3::NEG_Y, 3.).unwrap();
+        let angled = json!({"shape":"cone","size":[0.08,0.3,0.08],"offset":[0.,0.4,0.],"color":123,"roll_deg":90});
+        let group =
+            |n| serde_json::from_value::<Patch>(json!({"parts":vec![angled.clone();n]})).unwrap();
+        assert!(s.paint(ground, group(65), &map).is_err());
+        s.paint(ground, group(64), &map).unwrap();
+        let tip = Quat::from_array(s.file.decorations.last().unwrap().rot) * Vec3::Y;
+        assert!(tip.distance(Vec3::NEG_X) < 1e-5);
+        s.undo().unwrap();
+        assert_eq!(serde_json::to_vec(&s.file).unwrap(), original);
         for (hit, edit) in [
             (trunk, quick("more leaves", 0.).unwrap()),
             (ground, quick("different grass", 0.).unwrap()),

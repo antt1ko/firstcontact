@@ -6,6 +6,19 @@ normal and distance in metres. Y points up. A wall gets an amber outline.
 A point on the ground or a tree trunk gets a small marker. Visual-only
 decorations do not stop the ray.
 
+## F1 agent preferences
+
+Open **F1 → Agent** and choose **Apply** to save the settings on this computer.
+The desktop Designer listener uses these choices. Launching the regular game
+alone does not start a CLI agent.
+
+- **Default agent** selects Codex or Claude. Ctrl+P or Cmd+P in F7 temporarily switches agents.
+- **Design guide** prepares the selected agent on the next launch or waits until the first request. Preparing at launch uses one turn.
+- **Agent edits** applies edits automatically or holds the proposal for Enter in F7. Esc rejects a pending preview. Saving the map is separate.
+
+External MCP clients control their own calls to `commit_preview`. Credentials
+stay with the CLI. The settings file contains only preferences.
+
 ## Try it locally
 
 Build from the repository root with `cargo build --locked --release --bin first-contact`.
@@ -145,6 +158,13 @@ entry to `positive_x`, `negative_x`, `positive_y`, `negative_y`, `positive_z`
 or `negative_z`. The named local half is removed. Set `shape` to `sphere`
 in the same request to start from a box. A material can take a bundled
 `texture` and an `opacity` between 0 and 1.
+
+For a complex prop, group up to 64 parts in one undoable edit. Cones point
+along local +Y. A wedge has a right triangular face in XY and depth along Z.
+Use `yaw_deg`, `pitch_deg` and `roll_deg` for local YXZ rotations. Surface-aligned
+parts use yaw alone. Ask for the subject, scale, pose and defining features.
+The design guide asks agents to check the silhouette and connections from two
+directions. The bridge sends geometry, without a rendered screenshot.
 
 For a cosmetic treatment on a pinned hit plane use `details` with thin parts,
 `align_surface: true`, world offsets and local Z thickness. The editor aligns

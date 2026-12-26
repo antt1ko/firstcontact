@@ -2935,6 +2935,8 @@ fn spawn_details(
     let cube = meshes.add(Cuboid::default());
     let cylinder = meshes.add(Cylinder::new(0.5, 1.0));
     let sphere = meshes.add(Sphere::new(0.5).mesh().uv(14, 10));
+    let mut cone = None;
+    let mut wedge = None;
     let mut rounded = None;
     let far_cylinder = meshes.add(Cylinder::new(0.5, 1.).mesh().resolution(10));
     let far_sphere = meshes.add(Sphere::new(0.5).mesh().uv(8, 6));
@@ -3111,6 +3113,21 @@ fn spawn_details(
                         .clone()
                 },
             ),
+            Shape::Cone => cone
+                .get_or_insert_with(|| meshes.add(Cone::new(0.5, 1.0)))
+                .clone(),
+            Shape::Wedge => wedge
+                .get_or_insert_with(|| {
+                    meshes.add(
+                        Extrusion::new(
+                            Triangle2d::new(vec2(-0.5, -0.5), vec2(0.5, -0.5), vec2(-0.5, 0.5)),
+                            1.0,
+                        )
+                        .mesh()
+                        .build(),
+                    )
+                })
+                .clone(),
             Shape::Half { source, face } => meshes.add(half_mesh(source, face)),
             Shape::RoundedCylinder => rounded
                 .get_or_insert_with(|| meshes.add(rounded_cylinder()))
@@ -3160,7 +3177,11 @@ fn spawn_details(
             }
             Shape::Sphere if dune => None,
             Shape::Sphere => Some((sphere.clone(), far_sphere.clone(), size.max_element())),
-            Shape::Box | Shape::RoundedCylinder | Shape::Half { .. } => None,
+            Shape::Box
+            | Shape::Cone
+            | Shape::Wedge
+            | Shape::RoundedCylinder
+            | Shape::Half { .. } => None,
             Shape::Culm => culm
                 .as_ref()
                 .map(|(near, far, _)| (near.clone(), far.clone(), size.x)),

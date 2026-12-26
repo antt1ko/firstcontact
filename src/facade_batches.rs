@@ -23,7 +23,11 @@ impl<'a> Batches<'a> {
         if m.texture.is_some()
             || matches!(
                 prop.shape,
-                Shape::Culm | Shape::RoundedCylinder | Shape::Half { .. }
+                Shape::Culm
+                    | Shape::Cone
+                    | Shape::Wedge
+                    | Shape::RoundedCylinder
+                    | Shape::Half { .. }
             )
             || m.emissive.is_some()
             || m.opacity.unwrap_or(1.) != 1.
@@ -127,7 +131,11 @@ impl<'a> Batches<'a> {
                             Shape::Box => tiled.as_ref().unwrap_or(&cube),
                             Shape::Cylinder => &cylinders[level],
                             Shape::Sphere => &spheres[level],
-                            Shape::Culm | Shape::RoundedCylinder | Shape::Half { .. } => {
+                            Shape::Culm
+                            | Shape::Cone
+                            | Shape::Wedge
+                            | Shape::RoundedCylinder
+                            | Shape::Half { .. } => {
                                 unreachable!("drawn separately")
                             }
                         };

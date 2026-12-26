@@ -337,6 +337,10 @@ pub struct Detail {
     align_surface: bool,
     #[serde(default)]
     yaw_deg: f32,
+    #[serde(default)]
+    pitch_deg: f32,
+    #[serde(default)]
+    roll_deg: f32,
 }
 
 fn detail(
@@ -484,8 +488,8 @@ impl EditorSession {
                 }
             }
         } else {
-            if edit.parts.len() > 10 {
-                return Err("At most 10 parts per preview".into());
+            if edit.parts.len() > 64 {
+                return Err("At most 64 parts per preview".into());
             }
             for d in edit.parts {
                 let offset = Vec3::from_array(d.offset);
@@ -493,8 +497,16 @@ impl EditorSession {
                     return Err("Keep details within 8 m of the pin".into());
                 }
                 let mut center = hit.point + offset;
-                let mut rotation = Quat::from_rotation_y(d.yaw_deg.to_radians());
+                let mut rotation = Quat::from_euler(
+                    EulerRot::YXZ,
+                    d.yaw_deg.to_radians(),
+                    d.pitch_deg.to_radians(),
+                    d.roll_deg.to_radians(),
+                );
                 if d.align_surface {
+                    if d.pitch_deg != 0. || d.roll_deg != 0. {
+                        return Err("Use yaw only on a surface-aligned part".into());
+                    }
                     let normal = hit
                         .normal
                         .try_normalize()
