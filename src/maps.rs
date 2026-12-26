@@ -2640,6 +2640,50 @@ mod tests {
     }
 
     #[test]
+    fn embassy_warehouse_roof_gravel_is_loose_and_lumpy_not_smooth() {
+        let map = fixture(Level::Embassy);
+        let roof = map.solids.iter().find(|s| s.name == "gravel").unwrap();
+        let top = roof.pos[1] + roof.size[1] / 2.;
+        let on_roof = |p: [f32; 3]| {
+            (p[0] - roof.pos[0]).abs() < roof.size[0] / 2.
+                && (p[2] - roof.pos[2]).abs() < roof.size[2] / 2.
+        };
+        // Pebbles lie proud of the roof all over it, so the bed is not a
+        // flat picture of stones at a grazing glance (#838).
+        let pebbles: Vec<_> = map
+            .decorations
+            .iter()
+            .filter(|d| d.shape == Shape::Sphere && on_roof(d.pos))
+            .collect();
+        assert!(pebbles.len() >= 200, "{} pebbles", pebbles.len());
+        for p in &pebbles {
+            let rise = p.pos[1] + p.size[1] / 2. - top;
+            assert!((0.01..0.06).contains(&rise), "{p:?}");
+            assert!(p.size[0] < 0.12, "a pebble, not a boulder: {p:?}");
+        }
+        // Most lie where players arrive, round the head of the ladder, and
+        // the rest across the whole roof.
+        let ladder = map.ladders.iter().find(|l| l.height > 8.).unwrap();
+        let near = pebbles
+            .iter()
+            .filter(|p| (p.pos[0] - ladder.pos[0]).hypot(p.pos[2] - ladder.pos[2]) < 8.)
+            .count();
+        assert!(near * 2 > pebbles.len(), "{near} near the ladder");
+        for end in [-1., 1.] {
+            assert!(
+                pebbles
+                    .iter()
+                    .any(|p| (p.pos[2] - roof.pos[2]) * end > roof.size[2] / 3.)
+            );
+        }
+        // The texture is drawn fine enough that its stones stay round, not
+        // stepped, when you stand on them.
+        let png = include_bytes!("../assets/gravel.png");
+        let width = u32::from_be_bytes(png[16..20].try_into().unwrap());
+        assert!(width >= 1024, "gravel.png is {width} px");
+    }
+
+    #[test]
     fn embassy_warehouse_is_a_whisky_bond_with_casks_at_its_gate() {
         let map = fixture(Level::Embassy);
         let near =
