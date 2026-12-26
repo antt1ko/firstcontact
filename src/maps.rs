@@ -578,6 +578,9 @@ pub enum Model {
     PavilionRoof,
     /// The whisky bond's still room, kiln pagoda and ghost sign (#837).
     Distillery,
+    /// The Temple's near cherry trunks, limbs and twigs (#841), placed at
+    /// the world origin: one mesh per tree.
+    CherryWood,
 }
 
 impl Model {
@@ -607,6 +610,7 @@ impl Model {
             Self::FountainBasin => "embassy-basin.glb",
             Self::PavilionRoof => "temple-roof.glb",
             Self::Distillery => "embassy-distillery.glb",
+            Self::CherryWood => "temple-cherry-wood.glb",
         }
     }
 }
@@ -6489,6 +6493,31 @@ mod temple_tests {
             .filter(|d| d.material.color == 0xA4423A && d.pos[0].abs().max(d.pos[2].abs()) > 100.)
             .count();
         assert!(pagodas >= 4, "{pagodas} pagodas");
+    }
+
+    #[test]
+    fn temple_cherries_grow_from_one_bundled_wood_model_not_stiff_cylinders() {
+        let (file, _) = temple();
+        let wood = file
+            .models
+            .iter()
+            .find(|m| m.name == Model::CherryWood)
+            .expect("cherry wood");
+        assert_eq!((wood.pos, wood.scale), ([0.; 3], [1.; 3]));
+        assert!(bundled(Path::new("assets").join(wood.name.file())).is_file());
+        // The straight, flat-ended bark cylinders of the near cherries are
+        // gone (#841); only the far slope trees keep their simple limbs.
+        let stiff = file
+            .decorations
+            .iter()
+            .filter(|d| d.material.color == 0x7B7062 && d.pos[0].abs().max(d.pos[2].abs()) < 90.)
+            .count();
+        assert_eq!(stiff, 0, "{stiff} cylinder limbs in the playable area");
+        // The trunks still stop bullets where they stand.
+        let trunks = file.solids.iter().filter(|s| s.name == "trunk").count();
+        assert!(trunks >= 16, "{trunks} trunks");
+        // The budget it frees leaves room under the decoration cap.
+        assert!(file.decorations.len() <= 6400, "{}", file.decorations.len());
     }
 
     #[test]

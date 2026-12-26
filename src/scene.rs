@@ -4428,6 +4428,78 @@ mod tests {
     /// Each turned noughts-and-crosses block is drawn where its collision box
     /// is, at the same angle, and fills it (#813).
     #[test]
+    fn temple_cherry_wood_roots_each_tree_in_the_ground_under_its_trunk() {
+        use crate::sim::maps::{MapFile, Model};
+        let bytes = std::fs::read("assets/maps/temple.map.json").unwrap();
+        let map: MapFile = serde_json::from_slice(&bytes).unwrap();
+        let glb = gltf::Gltf::open(format!("assets/{}", Model::CherryWood.file())).unwrap();
+        let mut trees = 0;
+        for node in glb.scenes().next().unwrap().nodes() {
+            trees += 1;
+            let (t, _, _) = node.transform().decomposed();
+            let foot = Vec3::from_array(t);
+            // Every rooted tree still has its bullet-stopping trunk box.
+            assert!(
+                map.solids.iter().any(|s| s.name == "trunk"
+                    && Vec2::new(s.pos[0] - foot.x, s.pos[2] - foot.z).length() < 0.05),
+                "no trunk at {foot}"
+            );
+            let mut lo = Vec3::MAX;
+            let mut hi = Vec3::MIN;
+            let mut vertices = 0;
+            let (mut outwards, mut inwards) = (0., 0.);
+            for part in node.mesh().unwrap().primitives() {
+                assert!(
+                    part.material()
+                        .pbr_metallic_roughness()
+                        .base_color_texture()
+                        .is_none()
+                );
+                assert!(!part.material().double_sided());
+                let reader = part.reader(|_| glb.blob.as_deref());
+                assert!(reader.read_colors(0).is_some(), "vertex-coloured bark");
+                let points: Vec<Vec3> = reader
+                    .read_positions()
+                    .unwrap()
+                    .map(Vec3::from_array)
+                    .collect();
+                for &p in &points {
+                    lo = lo.min(p);
+                    hi = hi.max(p);
+                    vertices += 1;
+                }
+                // The faces wind outwards, along their normals: inward
+                // faces are culled and the bark shows its lit inside. Only
+                // small creases on the inside of tight bends fold over.
+                let normals: Vec<Vec3> = reader
+                    .read_normals()
+                    .unwrap()
+                    .map(Vec3::from_array)
+                    .collect();
+                let indices: Vec<u32> = reader.read_indices().unwrap().into_u32().collect();
+                for face in indices.chunks(3) {
+                    let [a, b, c] = [0, 1, 2].map(|i| face[i] as usize);
+                    let wound = (points[b] - points[a]).cross(points[c] - points[a]);
+                    let normal = normals[a] + normals[b] + normals[c];
+                    if wound.dot(normal) < 0. {
+                        inwards += wound.length();
+                    } else {
+                        outwards += wound.length();
+                    }
+                }
+            }
+            assert!(inwards < 0.05 * outwards, "{foot}: the bark winds inwards");
+            // Rooted below the moss, so no seam shows at the foot, and as tall
+            // as the trunk and its spreading limbs.
+            assert!(lo.y < -0.2, "{foot}: foot at {}", lo.y);
+            assert!(hi.y > 2.5, "{foot}: crown at {}", hi.y);
+            // A smooth, many-sided tube rather than a handful of boxes.
+            assert!(vertices > 800, "{foot}: {vertices} vertices");
+        }
+        assert_eq!(trees, 16);
+    }
+
+    #[test]
     fn embassy_noughts_and_crosses_blocks_are_drawn_where_they_collide() {
         use crate::sim::maps::{Model, fixture};
         let map = fixture(Level::Embassy);
