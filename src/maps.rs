@@ -2593,6 +2593,53 @@ mod tests {
     }
 
     #[test]
+    fn embassy_main_street_shops_each_have_their_own_frontage() {
+        let map = fixture(Level::Embassy);
+        // Upstairs, between the windows, each shop's face is clad in its
+        // own finish over the shared brick terrace.
+        let finish = |x: f32| {
+            let d = map
+                .decorations
+                .iter()
+                .filter(|d| {
+                    (d.pos[2] - 11.788).abs() < 0.005
+                        && (d.pos[0] - x).abs() < d.size[0] / 2.
+                        && (4.9..5.25).contains(&(d.pos[1] + d.size[1] / 2.))
+                })
+                .max_by(|a, b| a.size[0].total_cmp(&b.size[0]))
+                .unwrap_or_else(|| panic!("no frontage at x = {x}"));
+            (d.material.color, d.material.texture.clone())
+        };
+        let shops = [
+            ("Ghillie & Grill", -26.0),
+            ("Luigi's Pizza", -12.0),
+            ("Sue Yoo", -4.5),
+            ("the bakery", 4.0),
+        ];
+        let finishes: Vec<_> = shops.iter().map(|&(_, x)| finish(x)).collect();
+        for (i, a) in finishes.iter().enumerate() {
+            for (j, b) in finishes.iter().enumerate().skip(i + 1) {
+                assert_ne!(a, b, "{} and {} look alike", shops[i].0, shops[j].0);
+            }
+        }
+        // The cladding goes round the upstairs windows, never over them.
+        let panes: Vec<_> = map
+            .decorations
+            .iter()
+            .filter(|d| d.material.color == 0x7a97a0 && (d.pos[2] - 11.82).abs() < 0.01)
+            .collect();
+        assert!(panes.len() >= 6, "{} panes", panes.len());
+        for pane in panes {
+            let covered = map.decorations.iter().any(|d| {
+                (d.pos[2] - 11.788).abs() < 0.005
+                    && (d.pos[0] - pane.pos[0]).abs() < (d.size[0] + pane.size[0]) / 2. - 0.01
+                    && (d.pos[1] - pane.pos[1]).abs() < (d.size[1] + pane.size[1]) / 2. - 0.01
+            });
+            assert!(!covered, "cladding over the window at {:?}", pane.pos);
+        }
+    }
+
+    #[test]
     fn embassy_warehouse_is_a_whisky_bond_with_casks_at_its_gate() {
         let map = fixture(Level::Embassy);
         let near =
