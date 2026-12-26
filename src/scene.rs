@@ -4479,6 +4479,92 @@ mod tests {
         assert_eq!(blocks, 18, "nine blocks on each board");
     }
 
+    /// The still room's equipment is drawn wherever it collides (#837):
+    /// every collision box in the whisky bond lies within a piece of the
+    /// distillery model, which holds the stills, casks and crates asked for.
+    #[test]
+    fn embassy_still_room_collides_only_where_its_equipment_is_drawn() {
+        use crate::sim::maps::{Model, fixture};
+        let map = fixture(Level::Embassy);
+        let model = map
+            .models
+            .iter()
+            .find(|m| m.name == Model::Distillery)
+            .unwrap();
+        let base = Transform::from_translation(Vec3::from_array(model.pos))
+            .with_rotation(Quat::from_array(model.rot));
+        let glb = gltf::Gltf::open(format!("assets/{}", Model::Distillery.file())).unwrap();
+        let mut boxes = Vec::new();
+        let mut names = std::collections::HashMap::<String, usize>::new();
+        for node in glb.scenes().next().unwrap().nodes() {
+            let name = node.name().unwrap_or_default();
+            *names.entry(name.to_owned()).or_default() += 1;
+            let (t, r, s) = node.transform().decomposed();
+            let pose = base
+                * Transform::from_translation(Vec3::from_array(t))
+                    .with_rotation(Quat::from_array(r))
+                    .with_scale(Vec3::from_array(s));
+            let (mut lo, mut hi) = (Vec3::MAX, Vec3::MIN);
+            for part in node.mesh().unwrap().primitives() {
+                let reader = part.reader(|_| glb.blob.as_deref());
+                for p in reader.read_positions().unwrap() {
+                    let world = pose.transform_point(Vec3::from_array(p));
+                    lo = lo.min(world);
+                    hi = hi.max(world);
+                }
+            }
+            // The floor and ceiling span the room; they prove nothing.
+            if !matches!(name, "floor" | "ceiling") {
+                boxes.push((name.to_owned(), lo, hi));
+            }
+        }
+        for (name, count) in [
+            ("wash still", 1),
+            ("spirit still", 1),
+            ("wash still condenser", 1),
+            ("spirit still condenser", 1),
+            ("spirit receiver 1", 1),
+            ("spirit receiver 2", 1),
+            ("kiln pagoda", 1),
+            ("ghost sign", 1),
+            ("doors", 1),
+        ] {
+            assert_eq!(names.get(name), Some(&count), "{name}");
+        }
+        assert!(names["cask"] >= 24, "{} casks", names["cask"]);
+        let crates: usize = names
+            .iter()
+            .filter(|(n, _)| n.starts_with("bottle crate"))
+            .map(|(_, c)| c)
+            .sum();
+        assert!(crates >= 40, "{crates} crates of bottles");
+        // Every collision box in the bond, sampled at its corners, edges
+        // and centre, is inside some drawn piece (a cylinder's crossed
+        // boxes may reach a little past its round shell).
+        let bond = |p: Vec3| (-40. ..-30.).contains(&p.x) && (-23. ..-10.).contains(&p.z);
+        let mut checked = 0;
+        for solid in map.solids.iter().filter(|s| s.collision_only) {
+            let centre = Vec3::from_array(solid.pos);
+            if !bond(centre) {
+                continue;
+            }
+            checked += 1;
+            let turn = Quat::from_array(solid.rot);
+            let half = Vec3::from_array(solid.size) * 0.5;
+            for i in 0..27 {
+                let k = Vec3::new((i % 3) as f32, (i / 3 % 3) as f32, (i / 9) as f32) - 1.;
+                let p = centre + turn * (k * half);
+                assert!(
+                    boxes.iter().any(|(_, lo, hi)| {
+                        p.cmpge(*lo - 0.15).all() && p.cmple(*hi + 0.15).all()
+                    }),
+                    "collision at {p} with nothing drawn there ({solid:?})"
+                );
+            }
+        }
+        assert!(checked >= 15, "{checked} collision boxes in the bond");
+    }
+
     #[test]
     fn embassy_trucks_have_one_tyre_per_wheel_and_one_deck_surface() {
         use crate::sim::maps::Model;

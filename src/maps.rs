@@ -549,6 +549,8 @@ pub enum Model {
     Gateway,
     FountainBasin,
     PavilionRoof,
+    /// The whisky bond's still room, kiln pagoda and ghost sign (#837).
+    Distillery,
 }
 
 impl Model {
@@ -577,6 +579,7 @@ impl Model {
             Self::Gateway => "embassy-gate.glb",
             Self::FountainBasin => "embassy-basin.glb",
             Self::PavilionRoof => "temple-roof.glb",
+            Self::Distillery => "embassy-distillery.glb",
         }
     }
 }
@@ -2713,6 +2716,76 @@ mod tests {
         }
     }
 
+    /// The whisky bond's north block is a still room off the passage (#837):
+    /// walled and roofed, with a doorway where the red X was, room to walk
+    /// in among the stills, and the equipment solid where it is drawn.
+    #[test]
+    fn embassy_whisky_bond_has_a_still_room_off_the_passage() {
+        let map = fixture(Level::Embassy);
+        let inside = |s: &SolidData, p: Vec3| {
+            let local = Quat::from_array(s.rot).inverse() * (p - Vec3::from_array(s.pos));
+            (0..3).all(|i| local[i].abs() < s.size[i] / 2.)
+        };
+        let solid_at = |p: Vec3| map.solids.iter().any(|s| inside(s, p));
+        let wall_at = |p: Vec3| {
+            map.solids
+                .iter()
+                .any(|s| s.name == "brick" && !s.collision_only && inside(s, p))
+        };
+        // Walls on every side, the roof, and the passage wall beside and
+        // over the doorway.
+        for p in [
+            [-30.2, 1.5, -16.5],
+            [-39.8, 1.5, -16.5],
+            [-35., 1.5, -10.2],
+            [-35., 7.5, -16.5],
+            [-36., 1.5, -22.8],
+            [-30.6, 1.5, -22.8],
+            [-32.05, 3.5, -22.8],
+        ] {
+            assert!(wall_at(Vec3::from_array(p)), "no wall at {p:?}");
+        }
+        // Nothing of the old solid block is left in the room.
+        for p in [[-35., 3.5, -16.5], [-31., 6.5, -11.], [-39., 6.5, -22.]] {
+            assert!(!wall_at(Vec3::from_array(p)), "brick at {p:?}");
+        }
+        // A walk in from the passage, through the doorway and between the
+        // stills, is clear at knee and head height.
+        let walk = [
+            [-32.05, -25.],
+            [-32.05, -22.8],
+            [-32.05, -21.],
+            [-33.5, -18.],
+            [-35., -16.],
+            [-36., -14.],
+        ];
+        for leg in walk.windows(2) {
+            for k in 0..=10 {
+                let t = k as f32 / 10.;
+                let x = leg[0][0] + (leg[1][0] - leg[0][0]) * t;
+                let z = leg[0][1] + (leg[1][1] - leg[0][1]) * t;
+                for y in [0.5, 1.7] {
+                    assert!(!solid_at(Vec3::new(x, y, z)), "blocked at {x}, {y}, {z}");
+                }
+            }
+        }
+        // The stills, a spirit receiver and the cask rack are solid.
+        for p in [
+            [-38., 1.5, -12.95],
+            [-38.4, 1.5, -20.1],
+            [-31.05, 1., -16.85],
+        ] {
+            assert!(solid_at(Vec3::from_array(p)), "nothing solid at {p:?}");
+        }
+        let model = map
+            .models
+            .iter()
+            .find(|m| m.name == Model::Distillery)
+            .expect("the still room's model");
+        assert_eq!(model.pos, [-35., 0., -16.5]);
+        assert_eq!(model.rot, [0., 0., 0., 1.]);
+    }
+
     #[test]
     fn embassy_warehouse_roof_gravel_is_loose_and_lumpy_not_smooth() {
         let map = fixture(Level::Embassy);
@@ -3937,6 +4010,8 @@ mod tests {
                     && s.pos[1] - s.size[1] / 2. < 0.5
                     && s.size[0].min(s.size[2]) > 1.5
                     && s.size[1] < 3.
+                    // The bond's stills and receivers (#837) are not vehicles.
+                    && !((-40. ..-30.).contains(&s.pos[0]) && (-23. ..-10.).contains(&s.pos[2]))
             })
             .collect();
         assert!(bodies.len() >= 7, "{} vehicle bodies", bodies.len());
