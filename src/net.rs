@@ -9676,8 +9676,8 @@ mod tests {
         let encoded =
             transport::encode(&transport::Reply::Welcome(Level::Embassy, 3, revision)).unwrap();
         assert!(
-            encoded.starts_with(b"FC65"),
-            "expected FC65 tag, got {:?}",
+            encoded.starts_with(b"FC66"),
+            "expected FC66 tag, got {:?}",
             &encoded[..4.min(encoded.len())]
         );
         match transport::decode::<transport::Reply>(&encoded).unwrap() {

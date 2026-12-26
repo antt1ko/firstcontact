@@ -161,7 +161,7 @@ def rpc(op, **fields):
         ) as conn:
             conn.sendall(data)
             with conn.makefile("rb") as stream:
-                return json.loads(stream.readline(32768))
+                return json.loads(stream.readline(131072))
     except (OSError, ValueError, KeyError):
         return {"error": "No active local bridge. Start the game with --serve first."}
 
@@ -207,7 +207,7 @@ def select_target() -> dict:
 
 @app.tool()
 def inspect_selection(include_nearby: bool = False) -> dict:
-    """Read the existing F7 selection, request and history without changing the target. Set include_nearby for up to 24 solids and 24 GLB anchors within 18 m. Pick movable solid indices from this selection only."""
+    """Read the existing F7 selection, request and history without changing the target. Set include_nearby for up to 24 solids and 24 GLB anchors within 18 m. Also includes up to 128 nearby decorations nearest the pin. Solid and decoration indices are separate."""
     return rpc("nearby" if include_nearby else "inspect")
 
 
@@ -367,6 +367,18 @@ class Planting(Edit):
     plant: Plant
 
 
+class Appearance(Edit):
+    index: int = Field(ge=0)
+    color: int | None = Field(default=None, ge=0, le=0xFFFFFF)
+    shape: Literal["box", "cylinder", "rounded_cylinder", "sphere"] | None = None
+    size: list[float] | None = Field(default=None, min_length=3, max_length=3)
+
+
+class Modify(Edit):
+    kind: Literal["modify"]
+    decorations: list[Appearance] = Field(min_length=1, max_length=48)
+
+
 class Details(Edit):
     kind: Literal["details"]
     parts: list[Part] = Field(min_length=1, max_length=10)
@@ -374,9 +386,9 @@ class Details(Edit):
 
 @app.tool()
 def preview_edit(
-    selection: int, edit: Create | Transform | Surface | Planting | Details
+    selection: int, edit: Create | Transform | Surface | Planting | Details | Modify
 ) -> dict:
-    """Stage one reversible edit. Inspect nearby first. Create collision boxes at world XYZ centers in metres (Y up). Transform distinct movable solid indices together about their mean center. Translation is world XYZ or camera-relative [right,up,forward], limited to 12 m. Keep centers within 18 m. Surface changes the pinned wall. Planting and decorative details use the pinned hit, offsets in world axes. Use commit_preview with the returned selection."""
+    """Stage one reversible edit. Use modify with vicinity.decorations indices to reshape, resize or tint existing details. Inspect nearby first. Create collision boxes at world XYZ centers in metres (Y up). Transform distinct movable solid indices together about their mean center. Translation is world XYZ or camera-relative [right,up,forward], limited to 12 m. Keep centers within 18 m. Surface changes the pinned wall. Planting and decorative details use the pinned hit, offsets in world axes. Use commit_preview with the returned selection."""
     if isinstance(edit, (Create, Transform)):
         patch = {"action": edit.model_dump()}
     else:
@@ -387,6 +399,7 @@ def preview_edit(
 
 
 class Proposal(BaseModel):
+    decorations: list[Appearance] | None = Field(default=None, min_length=1, max_length=48)
     action: Create | Transform | None = None
     plant: Plant | None = None
     parts: list[Part] | None = Field(default=None, min_length=1, max_length=10)
@@ -403,7 +416,13 @@ To change geometry select movable indices from vicinity. For example {"action":{
 Use camera-relative right, up, forward or world XYZ. Include all relevant parts. Never invent IDs. Ask if ambiguous.
 On a trunk use plant set to leaves, lower_branches or wide_branches. On ground, lawn or bank use plant set to
 grass, tall_grass, ground_cover, fern, bush, shrub or hedge. This affects 1.5 metres.
-For visual props use {"parts":[{"shape":"box","offset":[0,0.5,0],"size":[1,1,1],"color":8355711,"texture":"wood","yaw_deg":0}]}.
+For existing visible details, use only IDs from vicinity.decorations, never solid or hit indices.
+Return {"decorations":[{"index":12,"shape":"rounded_cylinder"},{"index":13,"color":16766720}]}.
+Change only requested fields. Size is local XYZ in metres. Rotation is preserved.
+For rounder wheel shoulders use rounded_cylinder on the rubber cylinder only.
+For paint select matching panels on that object only. Preserve windows, trim and tires.
+Never add a substitute for an edit. If decorations are absent this operation is unavailable.
+For new visual props use {"parts":[{"shape":"box","offset":[0,0.5,0],"size":[1,1,1],"color":8355711,"texture":"wood","yaw_deg":0}]}.
 Use 1–10 boxes (box), cylinders (cylinder) or spheres (sphere). Offsets are centres in world axes
 relative to pose.hit.point, metres, Y up. RGB integer, optional texture wood, brick, planks,
 concrete, sandstone, plaster, paving or marble. Props have no collision.

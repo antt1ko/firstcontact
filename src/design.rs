@@ -279,6 +279,8 @@ impl Studio {
                 label = format!("Texture solid #{}", patch.texture_index.unwrap_or(surface));
             } else if let Some(plant) = &patch.plant {
                 label = format!("Plant {plant}")
+            } else if !patch.decorations.is_empty() {
+                label = format!("Change {} details", patch.decorations.len());
             } else if !patch.parts.is_empty() {
                 label = "Add details".into()
             } else if let Some(kind) = &patch.material {
@@ -408,7 +410,18 @@ fn relative_move(line: &str, s: &EditorSession, eye: Vec3, hit: Option<usize>) -
     })
 }
 
-fn nearby(file: &crate::sim::maps::MapFile, eye: Vec3) -> Value {
+fn nearby(file: &crate::sim::maps::MapFile, eye: Vec3, pin: Option<Vec3>) -> Value {
+    let mut props = Vec::new();
+    if let Some(point) = pin {
+        for (i, p) in file.decorations.iter().enumerate() {
+            let distance = point.distance(Vec3::from_array(p.pos));
+            if distance <= 6. && p.sway.is_none() && p.shape != crate::sim::maps::Shape::Culm {
+                props.push((distance, i, p));
+            }
+        }
+    }
+    props.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let decorations:Vec<_>=props.into_iter().take(128).map(|(_,i,p)|json!({"index":i,"shape":p.shape,"pos":p.pos,"size":p.size,"rot":p.rot,"color":p.material.color,"texture":p.material.texture})).collect();
     let mut objects = Vec::new();
     for (i, s) in file.solids.iter().enumerate() {
         let d = eye.distance(Vec3::from_array(s.pos));
@@ -431,7 +444,7 @@ fn nearby(file: &crate::sim::maps::MapFile, eye: Vec3) -> Value {
             .map(|(_, v)| v)
             .collect::<Vec<_>>()
     };
-    json!({"radius_m":18,"objects":nearest(objects),"models":nearest(models),"visual_scene":file.visual_scene})
+    json!({"decorations":decorations,"radius_m":18,"objects":nearest(objects),"models":nearest(models),"visual_scene":file.visual_scene})
 }
 
 #[derive(Component)]
@@ -879,6 +892,21 @@ pub(in super::super) fn update(
             {
                 Err("Stage this change first".into())
             }
+            "stage" if r.patch.as_ref().is_some_and(|p| !p.decorations.is_empty()) => (|| {
+                let patch = r.patch.unwrap();
+                let point = studio.hit.ok_or("Pin a surface first")?.point;
+                let changes =
+                    crate::net::editing::revised_details(&s.file, point, &patch.decorations)?;
+                studio.status = format!(
+                    "Change {} existing details / Enter apply / Esc cancel",
+                    changes.len()
+                );
+                studio.preview = Some((patch, None));
+                studio.ticket += 1;
+                studio.brief.clear();
+                Ok(())
+            })(
+            ),
             "stage" if r.patch.as_ref().is_some_and(|p| p.action.is_none()) => {
                 studio.preview = Some((r.patch.unwrap(), None));
                 studio.ticket += 1;
@@ -926,7 +954,7 @@ pub(in super::super) fn update(
                 if r.op == "nearby"
                     && let Ok(eye) = serde_json::from_value(studio.pose["eye"].clone())
                 {
-                    result["vicinity"] = nearby(&s.file, eye);
+                    result["vicinity"] = nearby(&s.file, eye, studio.hit.map(|h| h.point));
                 }
                 result
             }
@@ -1052,6 +1080,94 @@ pub(in super::super) fn update(
 mod tests {
     use super::*;
     use crate::sim::Level;
+
+    #[test]
+    fn embassy_body_pin_can_edit_visible_wheel_without_replacing_collision() {
+        use crate::sim::maps::Shape;
+        let level = Level::Embassy;
+        let mut s = EditorSession::open(level, crate::sim::maps::path(level)).unwrap();
+        let mut map = s.file.to_range(level).unwrap();
+        let eye = vec3(-19.94136, 1.557, 0.9561);
+        let dir = vec3(0.9191336, -0.2061576, 0.3356969).normalize();
+        let player = Player {
+            feet: eye - Vec3::Y * 1.55,
+            ..default()
+        };
+        let hit = map.ray(eye, dir, 10.).unwrap();
+        assert!(s.file.solids[hit.surface].collision_only);
+        let context = nearby(&s.file, eye, Some(hit.point));
+        let wheel = context["decorations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| {
+                p["shape"] == "cylinder" && (p["size"][0].as_f64().unwrap() - 0.7).abs() < 0.001
+            })
+            .unwrap();
+        let i = wheel["index"].as_u64().unwrap() as usize;
+        let before = s.file.decorations.clone();
+        let mut live = Live::default();
+        // Repaint all matching body panels, including the far corners, without touching glass or trim.
+        let mut painted = before.clone();
+        let mut edits = Vec::new();
+        for (id, prop) in painted.iter_mut().enumerate() {
+            if prop.material.color == 0x24282a
+                && Vec3::from_array(prop.pos).distance(vec3(-14., 0.6, 3.4)) < 2.4
+            {
+                assert!(
+                    context["decorations"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|v| v["index"] == id)
+                );
+                prop.material.color = 0xff0000;
+                edits.push(json!({"index":id,"color":0xff0000}));
+            }
+        }
+        assert_eq!(edits.len(), 25);
+        for (patch, expected) in [
+            (json!({"decorations":edits}), &painted),
+            (json!({"step":-1}), &before),
+        ] {
+            live.offline(
+                &mut s,
+                &mut map,
+                &player,
+                eye,
+                dir,
+                hit.surface,
+                Some(serde_json::from_value(patch).unwrap()),
+            )
+            .unwrap();
+            assert!(&s.file.decorations == expected);
+        }
+        for change in [
+            json!({"decorations":[{"index":i,"shape":"rounded_cylinder","color":12345}]}),
+            json!({"step":-1}),
+            json!({"step":1}),
+        ] {
+            let undo = change["step"] == -1;
+            live.offline(
+                &mut s,
+                &mut map,
+                &player,
+                eye,
+                dir,
+                hit.surface,
+                Some(serde_json::from_value(change).unwrap()),
+            )
+            .unwrap();
+            let mut expected = before.clone();
+            if !undo {
+                expected[i].shape = Shape::RoundedCylinder;
+                expected[i].material.color = 12345;
+            }
+            assert_eq!(s.file.decorations.len(), expected.len());
+            assert!(s.file.decorations == expected);
+            assert_eq!(map.ray(eye, dir, 10.).unwrap().surface, hit.surface);
+        }
+    }
 
     #[test]
     fn short_requests_are_relative_but_never_guess_at_negation() {

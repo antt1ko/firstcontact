@@ -17,6 +17,7 @@ pub enum UndoEntry {
     Patch(usize, SolidData, Option<String>),
     Tile(usize, Option<String>),
     Group(usize, usize),
+    Appearance(Vec<(usize, Decoration)>),
     Transform(Vec<(usize, SolidData)>),
     Detail(Vec3, usize, usize, Vec<(usize, String)>),
     Solid,
@@ -158,6 +159,11 @@ impl EditorSession {
                     self.file.scenery[i].name = name;
                 }
             }
+            UndoEntry::Appearance(old) => {
+                for (i, prop) in old {
+                    self.file.decorations[i] = prop;
+                }
+            }
             UndoEntry::Tile(i, old) => set_tile(&mut self.file, i, old),
             UndoEntry::Group(i, _) => self.file.solids.truncate(i),
             UndoEntry::Transform(old) => {
@@ -234,6 +240,60 @@ pub struct Patch {
     pub plant: Option<String>,
     #[serde(default)]
     pub parts: Vec<Detail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decorations: Vec<Appearance>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Appearance {
+    pub index: usize,
+    pub color: Option<u32>,
+    pub shape: Option<Shape>,
+    pub size: Option<[f32; 3]>,
+}
+
+pub fn revised_details(
+    file: &MapFile,
+    point: Vec3,
+    edits: &[Appearance],
+) -> Result<Vec<(usize, Decoration)>, String> {
+    if edits.is_empty() || edits.len() > 48 {
+        return Err("Select 1–48 details".into());
+    }
+    let mut changes = Vec::new();
+    for edit in edits {
+        let i = edit.index;
+        let old = file.decorations.get(i).ok_or("Unknown decoration")?;
+        if Vec3::from_array(old.pos).distance(point) > 6.
+            || old.sway.is_some()
+            || old.shape == Shape::Culm
+            || changes.iter().any(|(j, _)| *j == i)
+        {
+            return Err("Select distinct static details within 6 m of the pin".into());
+        }
+        let mut next = old.clone();
+        if let Some(color) = edit.color {
+            if color > 0xffffff {
+                return Err("Use a 24-bit RGB color".into());
+            }
+            next.material.color = color;
+        }
+        if let Some(shape) = &edit.shape {
+            if *shape == Shape::Culm {
+                return Err("Cannot convert to a culm".into());
+            }
+            next.shape = shape.clone();
+        }
+        if let Some(size) = edit.size {
+            if !size.iter().all(|n| (0.005..=8.).contains(n)) {
+                return Err("Size must be 0.005 to 8 m".into());
+            }
+            next.size = size;
+        }
+        changes.push((i, next));
+    }
+    Ok(changes)
 }
 
 use crate::sim::{
@@ -577,6 +637,8 @@ fn set_tile(file: &mut MapFile, i: usize, value: Option<String>) {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Change {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    decorations: Vec<(usize, Decoration)>,
     updates: Vec<(usize, SolidData)>,
     group: Option<(usize, usize, Vec<SolidData>)>,
     tile: Option<(usize, Option<String>)>,
@@ -591,6 +653,7 @@ struct Change {
 impl Change {
     fn capture(file: &MapFile, entry: &UndoEntry, reverse: bool) -> Result<Self, String> {
         let mut out = Self {
+            decorations: vec![],
             updates: vec![],
             group: None,
             tile: None,
@@ -602,6 +665,12 @@ impl Change {
             add: vec![],
         };
         match entry {
+            UndoEntry::Appearance(old) => {
+                out.decorations = old
+                    .iter()
+                    .map(|(i, _)| (*i, file.decorations[*i].clone()))
+                    .collect()
+            }
             UndoEntry::Tile(i, _) => out.tile = Some((*i, file.surface_tiles.get(i).cloned())),
             UndoEntry::Group(i, n) => {
                 out.group = Some((*i, if reverse { *n } else { 0 }, file.solids[*i..].to_vec()))
@@ -672,6 +741,9 @@ impl Change {
         }
         if let Some((i, solid)) = change.solid {
             *file.solids.get_mut(i).ok_or_else(bad)? = solid;
+        }
+        for (i, part) in change.decorations {
+            *file.decorations.get_mut(i).ok_or_else(bad)? = part;
         }
         file.scenery.truncate(change.plants);
         file.decorations.truncate(change.details);
@@ -779,7 +851,15 @@ impl Timeline {
                 .ray(req.eye, req.forward, 250.)
                 .filter(|h| h.surface == req.surface)
                 .ok_or("Surface changed. Pin again.")?;
-            if patch.plant.is_some() || !patch.parts.is_empty() {
+            if !patch.decorations.is_empty() {
+                let changes = revised_details(&s.file, hit.point, &patch.decorations)?;
+                let old = changes
+                    .into_iter()
+                    .map(|(i, v)| (i, std::mem::replace(&mut s.file.decorations[i], v)))
+                    .collect();
+                s.history.push(UndoEntry::Appearance(old));
+                s.file.to_range(s.level).map_err(|e| e.to_string())?
+            } else if patch.plant.is_some() || !patch.parts.is_empty() {
                 s.paint(hit, patch, world)?
             } else {
                 s.patch(hit.surface, patch, player, world)?

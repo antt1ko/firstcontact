@@ -474,6 +474,7 @@ pub struct SceneryData {
 pub enum Shape {
     Box,
     Cylinder,
+    RoundedCylinder,
     Sphere,
     /// A whole bamboo culm with its leaves (#840). `size` is its foot
     /// diameter, height and foot diameter; `rot` turns +Y onto the line it

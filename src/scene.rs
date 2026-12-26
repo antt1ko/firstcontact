@@ -2568,6 +2568,7 @@ fn spawn_map_visuals(
     let cube = meshes.add(Cuboid::default());
     let cylinder = meshes.add(Cylinder::new(0.5, 1.0));
     let sphere = meshes.add(Sphere::new(0.5).mesh().uv(14, 10));
+    let mut rounded = None;
     let far_cylinder = meshes.add(Cylinder::new(0.5, 1.).mesh().resolution(10));
     let far_sphere = meshes.add(Sphere::new(0.5).mesh().uv(8, 6));
     let mut tiled = std::collections::HashMap::new();
@@ -2871,6 +2872,9 @@ fn spawn_map_visuals(
                         .clone()
                 },
             ),
+            Shape::RoundedCylinder => rounded
+                .get_or_insert_with(|| meshes.add(rounded_cylinder()))
+                .clone(),
             Shape::Cylinder => {
                 cylinder_levels(
                     prop.texture_repeats,
@@ -2916,7 +2920,7 @@ fn spawn_map_visuals(
             }
             Shape::Sphere if dune => None,
             Shape::Sphere => Some((sphere.clone(), far_sphere.clone(), size.max_element())),
-            Shape::Box => None,
+            Shape::Box | Shape::RoundedCylinder => None,
             Shape::Culm => culm
                 .as_ref()
                 .map(|(near, far, _)| (near.clone(), far.clone(), size.x)),
@@ -3387,6 +3391,50 @@ fn build_terrain_mesh(terrain: &crate::sim::maps::TerrainMesh) -> Mesh {
 
 // Project each face in metres, keeping masonry courses horizontal on all walls.
 type MeshLevels = (Handle<Mesh>, Handle<Mesh>);
+
+/// Revolve a rounded shoulder inside the same unit bounds as a cylinder.
+fn rounded_cylinder() -> Mesh {
+    use bevy::mesh::{Indices, PrimitiveTopology};
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut uv = Vec::new();
+    let mut triangles = Vec::new();
+    const N: u32 = 64;
+    let mut profile = vec![(0., -0.5, 0., -1.)];
+    for side in [-1.0_f32, 1.] {
+        for step in 0..=5 {
+            let t = if side < 0. { 5 - step } else { step };
+            let (s, c) = (t as f32 * std::f32::consts::FRAC_PI_2 / 5.).sin_cos();
+            profile.push((0.4 + 0.1 * c, side * (0.4 + 0.1 * s), c, side * s));
+        }
+    }
+    profile.push((0., 0.5, 0., 1.));
+    for (row, &(radius, y, nr, ny)) in profile.iter().enumerate() {
+        for j in 0..=N {
+            let u = j as f32 / N as f32;
+            let (s, c) = (u * std::f32::consts::TAU).sin_cos();
+            positions.push([radius * c, y, radius * s]);
+            normals.push([nr * c, ny, nr * s]);
+            uv.push([u, 1. - row as f32 / (profile.len() - 1) as f32]);
+            if row > 0 && j < N {
+                let b = row as u32 * (N + 1) + j;
+                let a = b - N - 1;
+                if row > 1 {
+                    triangles.extend([a, b, a + 1]);
+                }
+                if row + 1 < profile.len() {
+                    triangles.extend([a + 1, b, b + 1]);
+                }
+            }
+        }
+    }
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, default());
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv);
+    mesh.insert_indices(Indices::U32(triangles));
+    mesh
+}
 
 /// The near and far cylinder meshes for a decoration, tiled when it repeats
 /// a texture.

@@ -112,6 +112,23 @@ To create solid geometry, supply up to 32 boxes with absolute centers within
 {"selection": 123, "edit": {"kind": "create", "boxes": [{"center": [2, 0.2, -3], "size": [3, 0.4, 0.3], "material": "wood"}]}}
 ```
 
+## Modify existing visible parts
+
+A pin may hit an invisible collision box. Inspect the nearest 128 static
+decorations within 6 m of the hit using `inspect_selection(include_nearby=true)`.
+Use `vicinity.decorations` indices only. They are separate from solid indices.
+Check position, color, size and rotation to distinguish body panels, glass,
+rubber and trim. Stage up to 48 changes in one `preview_edit` call.
+
+```json
+{"selection":123,"edit":{"kind":"modify","decorations":[{"index":12,"shape":"rounded_cylinder"},{"index":13,"color":16711680}]}}
+```
+
+Replace the example IDs with current IDs. Color is 24-bit RGB. Size is local
+XYZ in metres. Position, rotation and collision stay fixed. F7 shows a pending
+edit count. Enter applies the group, Esc cancels and undo restores the group.
+This edits map primitives. It cannot change vertices inside imported GLBs.
+
 ## Use a generated texture
 
 Ask an image-capable agent to generate an original seamless square tile
@@ -177,7 +194,7 @@ the stdio companion can instead own a game using `start_design`.
 
 ## Multiplayer
 
-Use matching FC65 builds for the server and every player. Set
+Use matching FC66 builds for the server and every player. Set
 `FC_DESIGN_SERVER=host:port` when starting the bridge to join through the
 normal client connection. Sign in as an admin. Use **F5 → Toggle Edit (F7)**
 or `/edit on`, then close the menu. Only the admin holding the editing session
