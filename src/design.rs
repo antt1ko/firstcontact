@@ -530,24 +530,24 @@ fn history_text(log: &[String], cursor: usize) -> String {
         "HISTORY {cursor}/{}   Shift+Up/Down   Del remove",
         log.len()
     );
-    // Keep the starting point pinned and scroll only when leaving a page.
-    let start = cursor.saturating_sub(1) / 5 * 5;
+    // Keep the newest five visible until the cursor moves below them.
+    let start = log.len().saturating_sub(5).min(cursor.saturating_sub(1));
     let end = (start + 5).min(log.len());
+    if end < log.len() {
+        text.push_str(&format!("\n     ... {} newer", log.len() - end));
+    }
+    for (i, label) in log.iter().enumerate().take(end).skip(start).rev() {
+        let marker = if i + 1 == cursor { ">" } else { " " };
+        text.push_str(&format!("\n{marker} {:02}  {label}", i + 1));
+    }
+    if start > 0 {
+        text.push_str(&format!("\n     ... {start} earlier"));
+    }
     text.push_str(if cursor == 0 {
         "\n> 00  Starting point"
     } else {
         "\n  00  Starting point"
     });
-    if start > 0 {
-        text.push_str(&format!("\n     ... {start} earlier"));
-    }
-    for (i, label) in log.iter().enumerate().take(end).skip(start) {
-        let marker = if i + 1 == cursor { ">" } else { " " };
-        text.push_str(&format!("\n{marker} {:02}  {label}", i + 1));
-    }
-    if end < log.len() {
-        text.push_str(&format!("\n     ... {} later", log.len() - end));
-    }
     if log.is_empty() {
         #[cfg(target_os = "macos")]
         text.push_str("\nRight Cmd or Option / Ctrl+D field / Cmd+V paste");
@@ -572,8 +572,8 @@ fn history_step(keys: &ButtonInput<KeyCode>) -> Option<i8> {
         return None;
     }
     match (keys.just_pressed(ArrowUp), keys.just_pressed(ArrowDown)) {
-        (true, false) => Some(-1),
-        (false, true) => Some(1),
+        (true, false) => Some(1),
+        (false, true) => Some(-1),
         _ => None,
     }
 }
@@ -1366,20 +1366,24 @@ mod tests {
             let text = history_text(&edits, cursor);
             let rows: Vec<_> = text.lines().skip(1).collect();
             assert_eq!(rows.len(), 3);
-            assert!(rows[cursor].starts_with('>'));
-            assert!(rows[0].ends_with("00  Starting point"));
+            assert!(rows[2 - cursor].starts_with('>'));
+            assert!(rows[2].ends_with("00  Starting point"));
             assert!(rows[1].ends_with("01  Paint"));
-            assert!(rows[2].ends_with("02  Resize"));
+            assert!(rows[0].ends_with("02  Resize"));
         }
         let long = vec!["Change".into(); 10];
-        assert!(history_text(&long, 5).ends_with("> 05  Change\n     ... 5 later"));
-        assert!(history_text(&long, 6).contains("... 5 earlier\n> 06  Change"));
+        assert!(history_text(&long, 5).contains("... 1 newer\n  09  Change"));
+        assert!(
+            history_text(&long, 6)
+                .ends_with("> 06  Change\n     ... 5 earlier\n  00  Starting point")
+        );
+        assert!(history_text(&long, 7).contains("> 07  Change\n  06  Change"));
     }
 
     #[test]
     fn history_moves_once_per_shift_arrow_and_ignores_text_undo() {
         use KeyCode::*;
-        for (shift, key, expected) in [(ShiftLeft, ArrowUp, -1), (ShiftRight, ArrowDown, 1)] {
+        for (shift, key, expected) in [(ShiftLeft, ArrowUp, 1), (ShiftRight, ArrowDown, -1)] {
             let mut keys = ButtonInput::default();
             keys.press(key);
             assert_eq!(history_step(&keys), None);

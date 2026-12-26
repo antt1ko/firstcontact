@@ -36,8 +36,8 @@ game and a loopback bridge. Only one bridge should run per OS user.
 | Bring back the last pin | Shift+F7 while the revision still matches |
 | Confirm a pending site, move or texture | Enter with an empty prompt |
 | Cancel | Ctrl+Esc or Cmd+Esc while waiting, Esc for a staged preview |
-| Undo across pins | Shift+Up |
-| Redo | Shift+Down |
+| Undo across pins | Shift+Down |
+| Redo | Shift+Up |
 | Save offline | Click **Save map** in F7 or press Ctrl+S or Cmd+S. This writes applied changes to the opened map file. |
 
 While F7 is open, typing takes priority over game shortcuts, including K for
@@ -111,7 +111,7 @@ The edit stack tracks applied changes separately.
    or press Enter in F7. Esc cancels. Always use the newest selection and
    refresh IDs after changes.
 5. Read `timeline.steps` and `timeline.cursor` from `inspect_selection`.
-   The cursor counts applied edits. F7 lists edits in order below
+   The cursor counts applied edits. F7 stacks edits newest first above
    `00 Starting point`, the state before the oldest retained edit. Shift+Up and Shift+Down
    move the marker and restore that state without removing rows. With the text
    field empty, Delete removes the marked edit and moves back one step.
