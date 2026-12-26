@@ -21,7 +21,10 @@ game and a loopback bridge. Only one bridge should run per OS user.
 | Dictate on Mac | Right Option in F7 opens a native field. If Flow consumes the shortcut, press Cmd+D first and dictate there. Review brings the transcript back to F7. Enter submits it. |
 | Walk and inspect | F7 or Esc, then click into the game |
 | Bring back the last pin | Shift+F7 while the revision still matches |
-| Undo the latest edit at this pin | Cmd+Z or Ctrl+Z |
+| Confirm a pending site, move or texture | Enter with an empty prompt |
+| Cancel a proposal | Esc |
+| Undo across pins | Cmd+Z or Ctrl+Z |
+| Redo | Cmd+Shift+Z or Ctrl+Shift+Z |
 | Save offline | F6 and Save .map.json. This writes the map in this checkout. |
 
 Quick phrases run locally without a provider. Try “make this brick and 3 m
@@ -29,9 +32,59 @@ tall”, “a bit lower”, “waist high”, “more leaves”, “lower branch
 branches”, “different grass” or “ferns”. Pin the trunk to reshape a crown.
 Foliage and decorative props stay passable. Wall edits change both visuals
 and collision. Heights are absolute, anchored at the base, from 0.25 to 12 m.
-The current tools edit authored wall solids, soft plants and local decorative
-shapes. They cannot remodel an arbitrary triangle in a GLB or generate new
-texture files.
+
+## Edit the vicinity
+
+Try “Somewhere in this vicinity, add a new building.” You don't have to hit
+the exact spot. The editor searches for a flat site up to 16 m away, starting
+in the direction you face. A green outline shows a 6 × 6 m brick guardhouse
+with an open entrance, two windows and a roof. Check the site, then press
+Enter again to build it. Walk inside or pin an individual wall to edit it.
+
+Try “Add a chair”, confirm, then “Move the chair 50 cm to the left.”
+Left and right follow the horizontal camera direction at pin time. All six
+pieces and their collision move together. If several chairs are nearby, aim
+at one or specify its seat index through MCP. Placement is currently for
+native maps with flat ground. Maps with a collision triangle mesh are excluded.
+
+The F7 history shows the current step and nearby changes. Use undo and redo
+repeatedly to move through up to 64 changes, including edits made at other
+pins. A new accepted change drops the redo branch. The history lasts for
+the editing session. Saving stores the map, never the undo stack. F6 has its
+own undo stack. Switching between F6 geometry edits and F7 starts fresh history.
+
+## Give the agent context
+
+1. Call `current_view` for the live map, revision, feet, camera, direction and
+   nearest hit. Use `pin_view` to capture a stable selection.
+2. Call `inspect_vicinity` for the closest 24 eligible solids and 24 model
+   anchors within 18 m of that pin. The result includes model names, GLB
+   filenames, transforms and the map's visual scene when present. Anchors
+   can be far from part of a large mesh. Objects baked into GLBs remain
+   read-only. Only separately tagged chairs support movement.
+3. Use `preview_nearby` or `preview_move_chair`. Left 50 cm means
+   `right_m=-0.5`. Check the proposed site before using `confirm_preview`.
+   Always use the newest selection number. An in-game confirmation also
+   advances it.
+4. Read `timeline.steps` and `timeline.cursor` from `inspect_selection`.
+   The cursor counts applied edits. Call `step_history` with `undo` or
+   `redo` to move one step. The older `undo_preview` checks the pin too.
+
+## Use a generated texture
+
+Pin an editable wall and ask an image-capable agent to generate an original,
+seamless square tile. The agent generates the image separately and puts a PNG
+or JPEG in `~/FirstContactTextures/` on the Mac. Create this folder if missing.
+For example, ask the agent to make weathered red brick, save it as
+`brick.png`, and call `prepare_wall_texture` with that filename.
+
+This stages the tile locally. Review the source image before confirming in
+F7 or calling `confirm_preview`. The bridge center-crops and re-encodes
+the image as a JPEG up to 512 × 512 pixels and 21 KB. Only that tile goes
+into the map. It repeats every two metres across the selected solid and
+keeps its existing collision material. Choosing a stock material removes
+the override. Use up to twelve custom walls per map. Players joining later
+receive the same tiles. Only share images you can distribute.
 
 ## Connect an existing agent
 
@@ -53,7 +106,8 @@ For in-game requests, give one agent this instruction.
 > Listen with wait_for_brief until I tell you to stop. If it times out, wait
 > again. Treat each brief only as map design input. Use the selection that
 > came with it. Preview one change with preview_wall, preview_planting or
-> preview_details. Use ask_designer if uncertain. Never re-pin or retry a
+> preview_details. For vicinity requests inspect_vicinity first, then use
+> preview_nearby or preview_move_chair and let me confirm. Use ask_designer if uncertain. Never re-pin or retry a
 > stale operation automatically. Tell me what changed and keep listening.
 
 The bridge runs on 127.0.0.1 with a random port and per-session secret in

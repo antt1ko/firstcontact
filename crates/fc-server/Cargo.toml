@@ -28,4 +28,6 @@ hmac = "0.12.1"
 sha2 = "0.10.9"
 
 [dev-dependencies]
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 fc-sim = { path = "../fc-sim", features = ["test-support"] }

@@ -4,7 +4,7 @@ use super::super::{Controls, browser, main_menu, settings};
 use super::{EditorSession, LevelEditor, Player, Range};
 use crate::net::{
     Client,
-    editing::{Patch, UndoEntry, editable, stamp},
+    editing::{Action, Live, Patch, Plan, editable},
 };
 use crate::sim::Hit;
 use bevy::{input::keyboard::KeyboardInput, prelude::*};
@@ -20,6 +20,52 @@ use std::{
 // for the connected agent, including negations and relative edits.
 fn quick(text: &str, current: f32) -> Option<Patch> {
     let line = text.trim().trim_end_matches('.').to_ascii_lowercase();
+    let normalized = line.replace(',', "").replace("vicintiy", "vicinity");
+    let words = normalized.split_whitespace().collect::<Vec<_>>();
+    let action = match words.as_slice() {
+        [
+            "somewhere",
+            "in",
+            "this" | "the",
+            "vicinity",
+            "add",
+            "a",
+            "new",
+            "building",
+        ]
+        | ["add", "a", "building" | "guardhouse"]
+        | ["add", "a", "new", "building", "nearby"]
+        | ["add", "a", "building", "nearby"] => Some(Action::Building),
+        ["add", "a", "chair"] | ["add", "a", "chair", "nearby"] => Some(Action::Chair),
+        [
+            "move",
+            "the" | "this",
+            "chair",
+            amount,
+            unit @ ("cm" | "m"),
+            "to",
+            "the",
+            side @ ("left" | "right"),
+        ] => {
+            let distance = amount.parse::<f32>().ok()?;
+            if !distance.is_finite() || distance <= 0. {
+                return None;
+            }
+            Some(Action::MoveChair {
+                right_m: distance
+                    * if *unit == "cm" { 0.01 } else { 1. }
+                    * if *side == "left" { -1. } else { 1. },
+                index: None,
+            })
+        }
+        _ => None,
+    };
+    if action.is_some() {
+        return Some(Patch {
+            action,
+            ..default()
+        });
+    }
     let phrase = [
         "make this wall ",
         "make this ",
@@ -124,6 +170,11 @@ pub(in super::super) struct Studio {
     poll: Instant,
     pending: Option<(Instant, Option<u64>)>,
     online: bool,
+    offline: Live,
+    preview: Option<(Patch, Option<Plan>)>,
+    log: Vec<String>,
+    cursor: usize,
+    recording: Option<(i8, String)>,
     ticket: u64,
     target: Option<usize>,
     revision: Option<[u8; 32]>,
@@ -147,6 +198,11 @@ impl Default for Studio {
             poll: Instant::now(),
             pending: None,
             online: false,
+            offline: default(),
+            preview: None,
+            log: vec![],
+            cursor: 0,
+            recording: None,
             // The same adapter may reconnect to another game. Stay within JS safe integers.
             ticket: getrandom::u64().unwrap_or_else(|_| std::process::id() as u64)
                 & ((1 << 52) - 1),
@@ -168,7 +224,7 @@ impl Studio {
         }
         self.poll = Instant::now();
         let path = dir.join("request");
-        if fs::metadata(&path).ok()?.len() > 4096 {
+        if fs::metadata(&path).ok()?.len() > 32768 {
             return None;
         }
         let data = fs::read(&path).ok()?;
@@ -190,67 +246,127 @@ impl Studio {
         edit: Option<Patch>,
         id: Option<u64>,
     ) -> Result<(), String> {
+        let eye: Vec3 =
+            serde_json::from_value(self.pose["eye"].clone()).map_err(|e| e.to_string())?;
+        let dir: Vec3 =
+            serde_json::from_value(self.pose["forward"].clone()).map_err(|e| e.to_string())?;
+        let mut edit = edit;
+        let surface = self.hit.map_or(usize::MAX, |h| h.surface);
+        let mut label = format!("Wall #{}", surface);
+        if let Some(patch) = edit.as_mut() {
+            if let Some(action) = &patch.action {
+                label = match action {
+                    Action::Building => "Add guardhouse",
+                    Action::Chair => "Add chair",
+                    Action::MoveChair { .. } => "Move chair",
+                }
+                .into();
+                let plan = s.plan(map, eye, dir, action, patch.site)?;
+                if patch.site.is_none() {
+                    patch.site = Some(plan.site);
+                    let p = plan.site;
+                    self.status = format!(
+                        "{label} at {:.1}, {:.1}, {:.1} / Enter confirm / Esc cancel",
+                        p.x, p.y, p.z
+                    );
+                    self.preview = Some((edit.unwrap(), Some(plan)));
+                    self.brief.clear();
+                    self.ticket += 1;
+                    return Ok(());
+                }
+            } else if patch.tile.is_some() {
+                label = format!("Texture wall #{surface}");
+            } else if let Some(plant) = &patch.plant {
+                label = format!("Plant {plant}")
+            } else if !patch.parts.is_empty() {
+                label = "Add details".into()
+            } else if let Some(kind) = &patch.material {
+                label = format!("Wall #{surface} / {kind}");
+            } else if let Some(height) = patch.height_m {
+                label = format!("Wall #{surface} / {height:.2} m");
+            }
+        }
+        self.preview = None;
+        let step = edit.as_ref().map_or(-1, |p| p.step.unwrap_or(0));
         if let Some(client) = client {
             if self.pending.is_some() {
                 return Err("Waiting for the server".into());
             }
-            let eye: [f32; 3] =
-                serde_json::from_value(self.pose["eye"].clone()).map_err(|e| e.to_string())?;
-            let dir: [f32; 3] =
-                serde_json::from_value(self.pose["forward"].clone()).map_err(|e| e.to_string())?;
             client.propose(
                 self.revision.ok_or("Missing server revision")?,
-                eye.into(),
-                dir.into(),
-                self.hit.map_or(usize::MAX, |h| h.surface),
+                eye,
+                dir,
+                surface,
                 edit,
             )?;
             self.pending = Some((Instant::now(), id));
+            self.recording = Some((step, label));
             self.status = "Waiting for server confirmation...".into();
-            self.brief.clear();
-            self.ticket += 1;
-            return Ok(());
-        }
-        self.apply(s, map, player, edit)
-    }
-    fn apply(
-        &mut self,
-        s: &mut EditorSession,
-        map: &mut Range,
-        p: &Player,
-        patch: Option<Patch>,
-    ) -> Result<(), String> {
-        let built = if let Some(edit) = patch {
-            if edit.plant.is_some() || !edit.parts.is_empty() {
-                s.paint(self.hit.ok_or("Aim at a surface")?, edit, map)?
-            } else {
-                s.patch(
-                    self.target.ok_or("No editable wall selected")?,
-                    edit,
-                    p,
-                    map,
-                )?
-            }
         } else {
-            if !matches!(s.history.last(),Some(UndoEntry::Patch(index,_)) if Some(*index)==self.target)
-                && !matches!(s.history.last(),Some(UndoEntry::Detail(point,..)) if self.hit.is_some_and(|h|h.point==*point))
-            {
-                return Err("No recent change at this pin".into());
-            }
-            let mut r = s
-                .undo()
-                .map_err(|e| e.to_string())?
-                .ok_or("Nothing to undo")?;
-            stamp(&mut r, &s.file);
-            r
-        };
-        self.revision = built.4;
-        *map = built;
+            self.offline
+                .offline(s, map, player, eye, dir, surface, edit)?;
+            self.recording = Some((step, label));
+            self.finish(map, s);
+            self.status = "Unsaved / Ctrl+Z undo / Ctrl+Shift+Z redo / F6 save".into();
+        }
         self.ticket += 1;
         self.brief.clear();
-        self.status = "Unsaved   /   Cmd or Ctrl+Z undo   /   F6 save menu".into();
         Ok(())
     }
+    fn finish(&mut self, map: &Range, s: &EditorSession) {
+        self.revision = map.4;
+        if let Some((step, label)) = self.recording.take() {
+            match step {
+                -1 => self.cursor = self.cursor.saturating_sub(1),
+                1 => self.cursor = (self.cursor + 1).min(self.log.len()),
+                _ => {
+                    self.log.truncate(self.cursor);
+                    self.log.push(label);
+                    if self.log.len() > 64 {
+                        self.log.remove(0);
+                    }
+                    self.cursor = self.log.len();
+                }
+            }
+        }
+        self.pose["revision"] = json!(map.4);
+        self.target = self
+            .target
+            .filter(|&i| s.file.solids.get(i).is_some_and(editable));
+    }
+    fn reset_history(&mut self) {
+        self.log.clear();
+        self.cursor = 0;
+        self.recording = None;
+        self.preview = None;
+        self.offline = default();
+    }
+}
+
+fn nearby(file: &crate::sim::maps::MapFile, eye: Vec3) -> Value {
+    let mut objects = Vec::new();
+    for (i, s) in file.solids.iter().enumerate() {
+        let d = eye.distance(Vec3::from_array(s.pos));
+        if d <= 18. && s.name != "chair_part" && !s.collision_only {
+            objects.push((d,json!({"index":i,"name":s.name,"pos":s.pos,"size":s.size,"movable":s.name=="chair","wall":editable(s)})));
+        }
+    }
+    let mut models = Vec::new();
+    for m in &file.models {
+        let d = eye.distance(Vec3::from_array(m.pos));
+        if d <= 18. {
+            models.push((d,json!({"model":m.name,"glb":m.name.file(),"pos":m.pos,"rot":m.rot,"scale":m.scale,"movable":false})));
+        }
+    }
+    let nearest = |mut entries: Vec<(f32, Value)>| {
+        entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+        entries
+            .into_iter()
+            .take(24)
+            .map(|(_, v)| v)
+            .collect::<Vec<_>>()
+    };
+    json!({"radius_m":18,"objects":nearest(objects),"models":nearest(models),"visual_scene":file.visual_scene})
 }
 
 #[derive(Component)]
@@ -285,7 +401,6 @@ pub(in super::super) fn setup(mut commands: Commands) {
                 (2, 16., 0xffffff),
                 (3, 13., 0xbacdc1),
                 (4, 12., 0xffae53),
-                #[cfg(target_os = "macos")]
                 (5, 13., 0xc3e6d6),
             ] {
                 let mut label = ui.spawn((
@@ -310,7 +425,7 @@ pub(in super::super) fn setup(mut commands: Commands) {
         });
 }
 fn view(map: &Range, player: &Player, origin: Vec3, dir: Vec3, hit: Option<Hit>) -> Value {
-    json!({"map":map.5.name,"feet":player.feet.to_array(),"eye":origin.to_array(),
+    json!({"map":map.5.name,"revision":map.4.or_else(||crate::sim::maps::revision(map.3).ok()),"feet":player.feet.to_array(),"eye":origin.to_array(),
                 "forward":dir.to_array(),"hit":hit.map(|h|json!({"point":h.point.to_array(),"normal":h.normal.to_array(),"surface":h.name,"distance_m":origin.distance(h.point)}))})
 }
 
@@ -338,12 +453,16 @@ pub(in super::super) fn update(
     use KeyCode::*;
     let allowed = link.as_deref().is_none_or(Client::editing);
     if studio.online != link.is_some() || !allowed && editor.designing {
+        studio.reset_history();
         studio.online = link.is_some();
         editor.session = None;
         editor.designing = false;
         editor.open = false;
         studio.target = None;
         studio.hit = None;
+    }
+    if !allowed && !studio.log.is_empty() {
+        studio.reset_history();
     }
     let mut request = None;
     if let Some((since, id)) = studio.pending {
@@ -358,6 +477,7 @@ pub(in super::super) fn update(
             if let Some(id) = id {
                 let _ = studio.reply(id, json!({"error":reason}));
             }
+            studio.recording = None;
             studio.status = reason;
             studio.pending = None;
         } else if map.4 != studio.revision {
@@ -368,7 +488,10 @@ pub(in super::super) fn update(
                 editor.designing = false;
                 editor.open = false;
             }
-            studio.status = "Live for everyone  /  Ctrl+Z undo at this pin".into();
+            if let Some(s) = editor.session.as_ref() {
+                studio.finish(&map, s);
+            }
+            studio.status = "Live / Ctrl+Z undo / Ctrl+Shift+Z redo".into();
             request = id.map(|id| Request {
                 id,
                 op: "inspect".into(),
@@ -425,6 +548,7 @@ pub(in super::super) fn update(
             .as_ref()
             .is_some_and(|s| s.level != map.3 || s.file.id != map.5.name)
     {
+        studio.preview = None;
         if editor.designing {
             editor.open = false;
             editor.designing = false;
@@ -440,7 +564,7 @@ pub(in super::super) fn update(
             studio.hit = None;
         }
     } else if recall {
-        if studio.hit.is_some() && editor.session.is_some() && studio.revision == map.4 {
+        if studio.pose.is_object() && editor.session.is_some() && studio.revision == map.4 {
             editor.open = true;
             editor.designing = true;
             studio.ticket += 1;
@@ -463,6 +587,10 @@ pub(in super::super) fn update(
             let origin = cam.translation;
             let dir = *cam.forward();
             let hit = map.ray(origin, dir, 250.);
+            studio.preview = None;
+            if studio.revision != map.4 || studio.pose["map"].as_str() != Some(&map.5.name) {
+                studio.reset_history();
+            }
             studio.hit = hit;
             studio.revision = map.4;
             studio.pose = view(&map, &player, origin, dir, hit);
@@ -482,7 +610,7 @@ pub(in super::super) fn update(
             studio.status = if studio.hit.is_some() {
                 "Enter to preview   /   Esc to close"
             } else {
-                "F7 to walk, then aim at a wall and press F7"
+                "Try add a building nearby or add a chair"
             }
             .into();
             editor.open = true;
@@ -562,10 +690,36 @@ pub(in super::super) fn update(
                 append_text(&mut studio.line, &text);
             }
         } else if shortcut && keys.just_pressed(KeyZ) {
-            if let Err(e) = studio.submit(link.as_deref_mut(), s, &mut map, &player, None, None) {
+            let step = if keys.pressed(ShiftLeft) || keys.pressed(ShiftRight) {
+                1
+            } else {
+                -1
+            };
+            if let Err(e) = studio.submit(
+                link.as_deref_mut(),
+                s,
+                &mut map,
+                &player,
+                Some(Patch {
+                    step: Some(step),
+                    ..default()
+                }),
+                None,
+            ) {
+                studio.status = e;
+            }
+        } else if keys.just_pressed(Enter)
+            && studio.line.trim().is_empty()
+            && studio.preview.is_some()
+        {
+            let (edit, _) = studio.preview.take().unwrap();
+            if let Err(e) =
+                studio.submit(link.as_deref_mut(), s, &mut map, &player, Some(edit), None)
+            {
                 studio.status = e;
             }
         } else if keys.just_pressed(Enter) && !studio.line.trim().is_empty() {
+            studio.preview = None;
             if let Some(edit) = quick(
                 &studio.line,
                 studio.target.map_or(0., |i| s.file.solids[i].size[1]),
@@ -577,7 +731,7 @@ pub(in super::super) fn update(
                 } else {
                     studio.line.clear();
                 }
-            } else if studio.dir.is_some() && studio.hit.is_some() {
+            } else if studio.dir.is_some() {
                 studio.ticket += 1;
                 studio.brief = std::mem::take(&mut studio.line);
                 studio.status = "Waiting for agent  /  F7 cancels".into();
@@ -589,8 +743,10 @@ pub(in super::super) fn update(
     }
     if let Some(r) = request {
         let change = match r.op.as_str() {
-            "pin" | "inspect" => Ok(()),
-            "edit" | "undo" | "clarify" if r.selection != Some(studio.ticket) => {
+            "pin" | "inspect" | "nearby" => Ok(()),
+            "edit" | "undo" | "confirm" | "tile" | "clarify"
+                if r.selection != Some(studio.ticket) =>
+            {
                 Err("Stale selection. Inspect again.".into())
             }
             "clarify" if !studio.brief.is_empty() => {
@@ -604,6 +760,43 @@ pub(in super::super) fn update(
                     .collect();
                 studio.brief.clear();
                 Ok(())
+            }
+            "tile" if studio.target.is_some() => (|| {
+                let tile = r.message.ok_or("Missing JPEG")?;
+                crate::sim::maps::wall_tile(&tile).map_err(|e| e.to_string())?;
+                studio.preview = Some((
+                    Patch {
+                        tile: Some(tile),
+                        ..default()
+                    },
+                    None,
+                ));
+                studio.ticket += 1;
+                studio.brief.clear();
+                studio.status = "Custom wall tile / Enter apply / Esc cancel".into();
+                Ok(())
+            })(),
+            "tile" => Err("Pin an editable wall first".into()),
+            "confirm" => {
+                if let Some((patch, _)) = studio.preview.take() {
+                    studio.submit(
+                        link.as_deref_mut(),
+                        s,
+                        &mut map,
+                        &player,
+                        Some(patch),
+                        Some(r.id),
+                    )
+                } else {
+                    Err("No pending preview".into())
+                }
+            }
+            "edit"
+                if r.patch
+                    .as_ref()
+                    .is_some_and(|p| p.site.is_some() || p.tile.is_some()) =>
+            {
+                Err("Stage this change first".into())
             }
             "edit" if r.patch.is_some() => studio.submit(
                 link.as_deref_mut(),
@@ -624,14 +817,33 @@ pub(in super::super) fn update(
                 json!({"error":e})
             }
             Ok(()) => {
-                json!({"selection":studio.ticket,"pose":studio.pose,"profile":studio.profile,"index":studio.target,
-                "solid":studio.target.and_then(|i|s.file.solids.get(i)),"brief":studio.brief})
+                let mut result = json!({"selection":studio.ticket,"timeline":{"steps":studio.log,"cursor":studio.cursor},
+                "preview":studio.preview.as_ref().map(|(_,plan)|plan.as_ref().map_or(json!({"tile":true}),|p|json!({"site":p.site,"parts":p.parts.len()}))),"pose":studio.pose,"profile":studio.profile,"index":studio.target,
+                "solid":studio.target.and_then(|i|s.file.solids.get(i)),"brief":studio.brief});
+                if r.op == "nearby"
+                    && let Ok(eye) = serde_json::from_value(studio.pose["eye"].clone())
+                {
+                    result["vicinity"] = nearby(&s.file, eye);
+                }
+                result
             }
         };
         if studio.pending.is_none()
             && let Err(e) = studio.reply(r.id, response)
         {
             studio.status = e.to_string();
+        }
+    }
+    if let Some((_, Some(plan))) = &studio.preview {
+        for piece in &plan.parts {
+            gizmos.cube(
+                Transform {
+                    translation: piece.pos.into(),
+                    rotation: Quat::from_array(piece.rot),
+                    scale: piece.size.into(),
+                },
+                Color::srgb(0.35, 1., 0.65),
+            );
         }
     }
     if let Some(i) = studio.target {
@@ -681,13 +893,41 @@ pub(in super::super) fn update(
                     studio.pose["hit"]["surface"].as_str().unwrap_or("No hit")
                 ),
             },
+            2 if studio.preview.is_some() && studio.line.is_empty() => {
+                "Review change before applying".into()
+            }
             2 if !studio.line.is_empty() => format!("{}_", studio.line),
             2 if !studio.brief.is_empty() => studio.brief.clone(),
             2 if studio.target.is_some() => "Make this brick and 3 m tall".into(),
             2 if studio.hit.is_some_and(|h| h.name == "trunk") => "More leaves".into(),
             2 => "Describe a change here...".into(),
             3 => studio.status.clone(),
+            5 if !studio.log.is_empty() => {
+                let mut text = format!(
+                    "HISTORY  {} / {}   Ctrl+Z   Ctrl+Shift+Z",
+                    studio.cursor,
+                    studio.log.len()
+                );
+                let start = studio
+                    .cursor
+                    .saturating_sub(3)
+                    .min(studio.log.len().saturating_sub(5));
+                for (i, label) in studio.log.iter().enumerate().skip(start).take(5) {
+                    let marker = if i + 1 == studio.cursor {
+                        ">"
+                    } else if i >= studio.cursor {
+                        "+"
+                    } else {
+                        " "
+                    };
+                    text.push_str(&format!("\n{marker} {:02}  {label}", i + 1));
+                }
+                text
+            }
+            #[cfg(target_os = "macos")]
             5 => "Right Option dictate  /  Cmd+D field  /  Cmd+V paste".into(),
+            #[cfg(not(target_os = "macos"))]
+            5 => "Ctrl+V paste  /  Ctrl+Z undo  /  Ctrl+Shift+Z redo".into(),
             _ if !studio.profiles.is_empty() => {
                 "Ctrl/Cmd+P profile  /  Free text sends pose + wall".into()
             }
@@ -717,6 +957,84 @@ mod tests {
         );
         assert!(quick("don't make this brick", 2.).is_none());
         assert!(quick("wood or metal", 2.).is_none());
+        assert!(matches!(
+            quick("Somewhere in this vicinity, add a new building.", 0.)
+                .unwrap()
+                .action,
+            Some(Action::Building)
+        ));
+        assert!(matches!(
+            quick("Move the chair 50 cm to the left.", 0.)
+                .unwrap()
+                .action,
+            Some(Action::MoveChair { right_m: -0.5, .. })
+        ));
+    }
+
+    #[test]
+    fn vicinity_edits_are_atomic_and_a_new_branch_discards_redo() {
+        let level = Level::Range;
+        let mut s = EditorSession::open(level, crate::sim::maps::path(level)).unwrap();
+        let mut map = s.file.to_range(level).unwrap();
+        let player = Player::default();
+        let eye = player.feet + Vec3::Y * 1.55;
+        let dir = vec3(2., 0., -1.).normalize();
+        let mut studio = Studio {
+            pose: view(&map, &player, eye, dir, None),
+            ..default()
+        };
+        let n = s.file.solids.len();
+        let perform =
+            |studio: &mut Studio, s: &mut EditorSession, map: &mut Range, patch: Patch| {
+                studio.submit(None, s, map, &player, Some(patch), None)?;
+                if let Some((patch, _)) = studio.preview.take() {
+                    studio.submit(None, s, map, &player, Some(patch), None)?;
+                }
+                Ok::<_, String>(())
+            };
+        let step = |i| Patch {
+            step: Some(i),
+            ..default()
+        };
+        perform(
+            &mut studio,
+            &mut s,
+            &mut map,
+            quick("add a chair", 0.).unwrap(),
+        )
+        .unwrap();
+        let original = s.file.solids[n..].to_vec();
+        assert_eq!(original.len(), 6);
+        perform(
+            &mut studio,
+            &mut s,
+            &mut map,
+            quick("move the chair 50 cm to the left", 0.).unwrap(),
+        )
+        .unwrap();
+        for (old, new) in original.iter().zip(&s.file.solids[n..]) {
+            assert!(
+                (Vec3::from_array(old.pos) - dir.cross(Vec3::Y) * 0.5).distance(new.pos.into())
+                    < 0.0001
+            );
+        }
+        let moved = map.4;
+        perform(&mut studio, &mut s, &mut map, step(-1)).unwrap();
+        assert_eq!(&s.file.solids[n..], original);
+        perform(&mut studio, &mut s, &mut map, step(1)).unwrap();
+        assert_eq!(map.4, moved);
+        perform(&mut studio, &mut s, &mut map, step(-1)).unwrap();
+        perform(
+            &mut studio,
+            &mut s,
+            &mut map,
+            quick("add a building nearby", 0.).unwrap(),
+        )
+        .unwrap();
+        assert!(s.file.solids.len() > n + 6);
+        assert!(perform(&mut studio, &mut s, &mut map, step(1)).is_err());
+        perform(&mut studio, &mut s, &mut map, step(-1)).unwrap();
+        assert_eq!(&s.file.solids[n..], original);
     }
 
     #[test]
@@ -731,10 +1049,16 @@ mod tests {
             target: Some(i),
             ..default()
         };
-        let p = Player::default();
+        let p = Player {
+            feet: vec3(0., 0., -6.),
+            ..default()
+        };
+        let eye = p.feet + Vec3::Y * 1.55;
+        studio.hit = map.ray(eye, Vec3::NEG_Z, 10.);
+        studio.pose = view(&map, &p, eye, Vec3::NEG_Z, studio.hit);
         for phrase in ["wood", "make this brick and 3 m tall", "height 13"] {
             let rev = map.4;
-            let result = studio.apply(&mut s, &mut map, &p, quick(phrase, 2.));
+            let result = studio.submit(None, &mut s, &mut map, &p, quick(phrase, 2.), None);
             if phrase == "height 13" {
                 assert!(result.is_err());
                 assert_eq!(rev, map.4);
@@ -749,7 +1073,9 @@ mod tests {
         };
         assert_eq!(ray(&map), Some(i));
         assert_eq!(s.file.solids[i].pos[1], 1.5);
-        studio.apply(&mut s, &mut map, &p, None).unwrap();
+        studio
+            .submit(None, &mut s, &mut map, &p, None, None)
+            .unwrap();
         assert_eq!(ray(&map), None);
         assert_eq!(s.file.solids[i].name, "wood");
     }

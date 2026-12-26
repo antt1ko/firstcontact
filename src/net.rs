@@ -2538,7 +2538,14 @@ impl Peer {
     ) -> io::Result<Option<Shot>> {
         self.idle_ticks = self.idle_ticks.saturating_add(1);
         for _ in 0..16 {
-            let Some(request) = self.wire.receive::<transport::Request>(2048)? else {
+            let Some(request) =
+                self.wire
+                    .receive::<transport::Request>(if self.admin && self.editing {
+                        32768
+                    } else {
+                        2048
+                    })?
+            else {
                 break;
             };
             match request {
@@ -5833,7 +5840,7 @@ mod prediction {
                 .map(|p| serde_json::to_string(&p))
                 .transpose()
                 .map_err(|e| e.to_string())?;
-            if patch.as_ref().is_some_and(|p| p.len() > 1850) {
+            if patch.as_ref().is_some_and(|p| p.len() > 30000) {
                 return Err("Split this edit into smaller pieces.".into());
             }
             self.channel.edit_error = None;
@@ -8092,8 +8099,37 @@ mod tests {
         assert_eq!(mb.0[wall.surface].size.y, 2.5);
         assert_eq!(mb.0[wall.surface].name, "wood");
         assert!(a.propose(old, eye, aim, wall.surface, patch()).is_err());
+        // A tile larger than the normal input frame must reach current peers
+        // and be included in the exact bytes downloaded by a new arrival.
+        use base64::Engine;
+        let mut jpeg = Vec::new();
+        let pixels: Vec<u8> = (0..128 * 128 * 3).map(|i| (i * 31) as u8).collect();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode(&pixels, 128, 128, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let tile = base64::engine::general_purpose::STANDARD.encode(jpeg);
+        assert!(tile.len() > 2048);
+        a.propose(
+            ma.4.unwrap(),
+            eye,
+            aim,
+            wall.surface,
+            Some(editing::Patch {
+                tile: Some(tile.clone()),
+                ..default()
+            }),
+        )
+        .unwrap();
+        pump(&mut a, &mut b, &mut ma, &mut mb, &mut pa, &mut pb, 35);
+        assert_eq!(
+            mb.5.wall_tiles.get(&wall.surface),
+            Some(&tile),
+            "{:?}",
+            a.edit_error()
+        );
         let late = Client::with_latency(&addr, 0).unwrap();
         let (mc, _) = late.world();
+        assert_eq!(mc.5.wall_tiles, mb.5.wall_tiles);
         assert_eq!(mc.4, ma.4);
         assert_eq!(mc.0[wall.surface].name, "wood");
         // The Ready message crosses TCP after connect returns. Don't edit
@@ -8107,6 +8143,23 @@ mod tests {
         a.propose(ma.4.unwrap(), eye, aim, wall.surface, None)
             .unwrap();
         pump(&mut a, &mut b, &mut ma, &mut mb, &mut pa, &mut pb, 30);
+        assert!(mb.5.wall_tiles.is_empty());
+        for step in [1, -1, -1] {
+            a.propose(
+                ma.4.unwrap(),
+                eye,
+                aim,
+                wall.surface,
+                Some(editing::Patch {
+                    step: Some(step),
+                    ..default()
+                }),
+            )
+            .unwrap();
+            pump(&mut a, &mut b, &mut ma, &mut mb, &mut pa, &mut pb, 30);
+            assert_eq!(mb.5.wall_tiles.contains_key(&wall.surface), step == 1);
+            assert_eq!(ma.4, mb.4);
+        }
         assert_eq!(mb.0[wall.surface].name, "wall", "{:?}", a.edit_error());
         a.say("/edit off".into());
         b.say("/edit on".into());

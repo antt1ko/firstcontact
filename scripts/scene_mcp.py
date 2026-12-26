@@ -1,12 +1,14 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mcp==1.30.0", "httpx>=0.27,<1"]
+# dependencies = ["mcp==1.30.0", "httpx>=0.27,<1", "pillow>=12,<14"]
 # ///
 """Local stdio companion for First Contact's offline F7 design mode."""
 
 import argparse
 import asyncio
+import base64
 import getpass
+import io
 import itertools
 import json
 import os
@@ -98,11 +100,21 @@ class Bridge(socketserver.StreamRequestHandler):
     def handle(self):
         self.connection.settimeout(4)
         try:
-            request = json.loads(self.rfile.readline(4097))
+            request = json.loads(self.rfile.readline(32769))
             if not secrets.compare_digest(request.pop("token"), self.server.token):
                 return
             op = request.pop("op")
-            if op not in ("pin", "inspect", "look", "edit", "undo", "clarify"):
+            if op not in (
+                "pin",
+                "inspect",
+                "look",
+                "edit",
+                "undo",
+                "clarify",
+                "tile",
+                "confirm",
+                "nearby",
+            ):
                 return
             result = local_rpc(op, **request)
             self.wfile.write(json.dumps(result).encode() + b"\n")
@@ -143,7 +155,7 @@ def rpc(op, **fields):
             ).encode()
             + b"\n"
         )
-        if len(data) > 4096:
+        if len(data) > 32768:
             return {"error": "Split this request into smaller edits"}
         with socket.create_connection(
             ("127.0.0.1", session["port"]), timeout=35
@@ -169,7 +181,7 @@ def local_rpc(op, **fields):
         request, reply = directory / "request", directory / "reply"
         tmp = directory / "request.tmp"
         data = json.dumps(dict(id=nonce, op=op, **fields), allow_nan=False).encode()
-        if len(data) > 4096:
+        if len(data) > 32768:
             return {"error": "Split this request into smaller edits"}
         tmp.write_bytes(data)
         tmp.replace(request)
@@ -230,6 +242,81 @@ def preview_wall(
 def undo_preview(selection: int) -> dict:
     """Undo the latest preview at this pin. Returns a fresh selection."""
     return rpc("undo", selection=selection)
+
+
+@app.tool()
+def inspect_vicinity() -> dict:
+    """After pin_view, list up to 24 solids and 24 model anchors within 18 m of that camera. GLB models are read-only."""
+    return rpc("nearby")
+
+
+@app.tool()
+def preview_nearby(selection: int, kind: Literal["building", "chair"]) -> dict:
+    """Find a free location and outline a guardhouse or a chair. Confirm with confirm_preview."""
+    return rpc("edit", selection=selection, patch={"action": {"kind": kind}})
+
+
+@app.tool()
+def preview_move_chair(
+    selection: int, right_m: float, index: int | None = None
+) -> dict:
+    """Outline a sideways move relative to the pinned view. Left 50 cm is -0.5. Pass index to resolve ambiguity."""
+    if not 0.01 <= abs(right_m) <= 5:
+        return {"error": "Move by 1 cm to 5 m"}
+    return rpc(
+        "edit",
+        selection=selection,
+        patch={"action": {"kind": "move_chair", "index": index, "right_m": right_m}},
+    )
+
+
+@app.tool()
+def prepare_wall_texture(selection: int, filename: str) -> dict:
+    """Stage an original square texture for this wall. Put PNG or JPEG in ~/FirstContactTextures first. Confirm separately to share."""
+    from PIL import Image, ImageOps
+
+    if not filename or Path(filename).name != filename:
+        return {"error": "Use a filename in ~/FirstContactTextures"}
+    path = Path.home() / "FirstContactTextures" / filename
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 24_000_000:
+            return {
+                "error": "Use a regular image up to 24 MB in ~/FirstContactTextures"
+            }
+        with Image.open(path, formats=("PNG", "JPEG")) as img:
+            if img.width * img.height > 16_777_216:
+                return {"error": "Use an image up to 16 megapixels"}
+            rgb = img.convert("RGB")
+            for size in (512, 384, 256, 192):
+                tile = ImageOps.fit(rgb, (size, size), method=Image.Resampling.LANCZOS)
+                for quality in (90, 76, 60, 45):
+                    buffer = io.BytesIO()
+                    tile.save(buffer, format="JPEG", quality=quality, optimize=True)
+                    if buffer.tell() <= 21000:
+                        result = rpc(
+                            "tile",
+                            selection=selection,
+                            message=base64.b64encode(buffer.getvalue()).decode(),
+                        )
+                        result["tile_px"] = size
+                        return result
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return {"error": "Cannot read that PNG or JPEG"}
+    return {"error": "Use a less complex tile"}
+
+
+@app.tool()
+def confirm_preview(selection: int) -> dict:
+    """Apply the pending placement, move or wall tile. Online this immediately shares the change with everyone."""
+    return rpc("confirm", selection=selection)
+
+
+@app.tool()
+def step_history(selection: int, direction: Literal["undo", "redo"]) -> dict:
+    """Step across pins in this editing session. Read timeline.cursor and timeline.steps on the returned selection."""
+    return rpc(
+        "edit", selection=selection, patch={"step": -1 if direction == "undo" else 1}
+    )
 
 
 @app.tool()
@@ -299,7 +386,19 @@ def preview_details(selection: int, parts: list[Part]) -> dict:
     )
 
 
+class Nearby(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    kind: Literal["chair", "building"]
+
+
+class Move(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    kind: Literal["move_chair"]
+    right_m: float = Field(ge=-5, le=5, allow_inf_nan=False)
+
+
 class Proposal(BaseModel):
+    action: Nearby | Move | None = None
     plant: Plant | None = None
     parts: list[Part] | None = Field(default=None, min_length=1, max_length=10)
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -309,6 +408,8 @@ class Proposal(BaseModel):
 
 
 RULES = """You interpret a map designer's request at the pinned point. Choose exactly one operation.
+For a nearby building (single guardhouse) or chair return {"action":{"kind":"building"}} or {"action":{"kind":"chair"}}.
+For a chair move use {"action":{"kind":"move_chair","right_m":-0.5}} for 50 cm left, positive for right. These changes require confirmation.
 On a trunk use plant set to leaves, lower_branches or wide_branches. On ground, lawn or bank use plant set to
 grass, tall_grass, ground_cover, fern, bush, shrub or hedge. This affects 1.5 metres.
 For visual props use {"parts":[{"shape":"box","offset":[0,0.5,0],"size":[1,1,1],"color":8355711,"texture":"wood","yaw_deg":0}]}.

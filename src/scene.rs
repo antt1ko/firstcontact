@@ -1691,6 +1691,39 @@ fn spawn_map(
             (m, mat)
         });
     let mut tiles = std::collections::HashMap::new();
+    for (&index, tile) in &map.5.wall_tiles {
+        let s = &map.0[index];
+        let Ok(img) = crate::sim::maps::wall_tile(tile) else {
+            continue;
+        };
+        use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+        let mut texture = Image::new(
+            Extent3d {
+                width: img.width(),
+                height: img.height(),
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            img.into_raw(),
+            TextureFormat::Rgba8UnormSrgb,
+            default(),
+        );
+        texture.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+            address_mode_u: ImageAddressMode::Repeat,
+            address_mode_v: ImageAddressMode::Repeat,
+            ..ImageSamplerDescriptor::linear()
+        });
+        let mat = materials.add(StandardMaterial {
+            base_color_texture: Some(images.add(texture)),
+            perceptual_roughness: 0.87,
+            ..default()
+        });
+        commands.spawn((
+            Mesh3d(meshes.add(tiled_box(s.size / 2.))),
+            MeshMaterial3d(mat),
+            s.pose.with_scale(s.size),
+        ));
+    }
     let mut part = |mesh: &Handle<Mesh>, pose: Transform, rgb: u32| {
         let mat = palette.entry(rgb).or_insert_with(|| {
             materials.add(StandardMaterial {
@@ -1905,8 +1938,9 @@ fn spawn_map(
         // batched mesh per material (~6-10 draw calls instead of thousands).
         let mut buckets: std::collections::BTreeMap<&'static str, Vec<&crate::sim::Solid>> =
             std::collections::BTreeMap::new();
-        for s in &map.0 {
-            if s.name == "trunk"
+        for (index, s) in map.0.iter().enumerate() {
+            if map.5.wall_tiles.contains_key(&index)
+                || s.name == "trunk"
                 || s.collision_only
                 || s.name == "moving plate"
                 || s.name == "board"
@@ -1942,7 +1976,7 @@ fn spawn_map(
     // Bound generated geometry even for densely overlapping downloaded walls.
     let mut mesh_budget = 1_200_000;
     for (index, s) in map.0.iter().enumerate() {
-        if s.name == "trunk" || s.collision_only {
+        if map.5.wall_tiles.contains_key(&index) || s.name == "trunk" || s.collision_only {
             continue;
         }
         let clipped;
