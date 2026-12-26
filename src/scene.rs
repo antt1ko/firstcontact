@@ -1380,7 +1380,7 @@ pub(super) fn finish_warmup(mut commands: Commands, mut samples: Query<(Entity, 
 }
 
 #[derive(Component)]
-pub struct Scenery(Level, Option<[u8; 32]>);
+pub struct Scenery(pub(super) Level, pub(super) Option<[u8; 32]>);
 
 #[derive(Resource)]
 pub struct SkyTexture {

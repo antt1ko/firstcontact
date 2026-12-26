@@ -199,11 +199,13 @@ const RAIN_HEIGHT: f32 = 12.;
 const FLASH_LUX: f32 = 55000.;
 
 pub(super) fn install(app: &mut App) {
+    app.init_resource::<PaintedArt>();
     app.add_systems(Startup, setup).add_systems(
         Update,
         (
             apply.after(scene::scenery),
             tint_sky,
+            tint_painted_art.after(apply),
             lightning,
             precipitation.after(apply),
         ),
@@ -345,13 +347,7 @@ fn tint_sky(
         let at = light * MOON_DISTANCE;
         *transform = Transform::from_translation(at).looking_at(at * 2., up);
     }
-    let c = sky.now.sky_tint;
-    let flash = sky.flash * 0.8;
-    let tint = Color::srgb(
-        (c[0] + flash).min(1.),
-        (c[1] + flash).min(1.),
-        (c[2] + flash).min(1.),
-    );
+    let tint = dome_tint(&sky);
     for (handle, dome) in &domes {
         let texture = (!sky.now.overcast).then(|| dome.0.clone());
         // Look before writing: a write marks the material for upload.
@@ -364,6 +360,118 @@ fn tint_sky(
             material.base_color_texture = texture;
         }
     }
+}
+
+/// The sky dome's colour now: the time of day's sky tint, brightened by a
+/// lightning flash.
+fn dome_tint(sky: &Sky) -> Color {
+    let c = sky.now.sky_tint;
+    let flash = sky.flash * 0.8;
+    Color::srgb(
+        (c[0] + flash).min(1.),
+        (c[1] + flash).min(1.),
+        (c[2] + flash).min(1.),
+    )
+}
+
+/// Map art that ignores the scene's light: unlit materials, and art that
+/// glows at full strength with its own colour texture, in the map's GLB
+/// scenes. A painted mountain backdrop is the case in point (#850). Like
+/// the sky dome it is painted in daylight, so it takes the dome's tint:
+/// dark at night, warm at dawn. Keyed by material, with its own colours.
+#[derive(Resource, Default)]
+pub(super) struct PaintedArt(std::collections::HashMap<AssetId<StandardMaterial>, Own>);
+
+/// A painted material's own colour and glow, before any tint.
+#[derive(Clone, Copy)]
+pub(super) struct Own {
+    base: Color,
+    glow: LinearRgba,
+    unlit: bool,
+}
+
+impl Own {
+    fn of(material: &StandardMaterial) -> Option<Self> {
+        // A dimly glowing sign or display (Embassy's folio prints glow at
+        // 0.24) still lights up the night, so only full-strength glow counts.
+        let glow = material.emissive;
+        let self_lit = material.emissive_texture.is_some()
+            && material.emissive_texture == material.base_color_texture
+            && glow.red.min(glow.green).min(glow.blue) >= 0.9;
+        (material.unlit || self_lit).then_some(Self {
+            base: material.base_color,
+            glow,
+            unlit: material.unlit,
+        })
+    }
+
+    /// The colour and glow under the dome's `tint`. Unlit art takes the
+    /// tint in its colour; self-lit art takes it in its glow.
+    fn under(self, tint: Color) -> (Color, LinearRgba) {
+        let t = tint.to_linear();
+        let mul = |c: LinearRgba| {
+            LinearRgba::new(c.red * t.red, c.green * t.green, c.blue * t.blue, c.alpha)
+        };
+        if self.unlit {
+            (mul(self.base.to_linear()).into(), self.glow)
+        } else {
+            (self.base, mul(self.glow))
+        }
+    }
+}
+
+/// Tints painted map art with the sky dome (#850). Only materials under a
+/// GLB scene in the map's own `Scenery` count, so rifles, effects and the
+/// HUD keep their colours.
+#[allow(clippy::type_complexity)]
+fn tint_painted_art(
+    sky: Res<Sky>,
+    added: Query<
+        (Entity, &MeshMaterial3d<StandardMaterial>),
+        Added<MeshMaterial3d<StandardMaterial>>,
+    >,
+    parents: Query<&ChildOf>,
+    scenes: Query<(), With<SceneRoot>>,
+    maps: Query<(), With<scene::Scenery>>,
+    mut art: ResMut<PaintedArt>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    let mut fresh = false;
+    for (entity, handle) in &added {
+        let id = handle.0.id();
+        if art.0.contains_key(&id) {
+            continue;
+        }
+        let Some(own) = materials.get(id).and_then(Own::of) else {
+            continue;
+        };
+        let (mut in_scene, mut in_map) = (false, false);
+        for ancestor in parents.iter_ancestors(entity) {
+            in_scene |= scenes.contains(ancestor);
+            in_map |= maps.contains(ancestor);
+        }
+        if in_scene && in_map {
+            art.0.insert(id, own);
+            fresh = true;
+        }
+    }
+    if !fresh && !sky.is_changed() {
+        return;
+    }
+    let tint = dome_tint(&sky);
+    art.0.retain(|&id, own| {
+        let Some(material) = materials.get(id) else {
+            return false; // The map changed and its art is gone.
+        };
+        let (base, glow) = own.under(tint);
+        // Look before writing: a write marks the material for upload.
+        if material.base_color != base || material.emissive != glow {
+            let material = materials.get_mut(id).expect("checked above");
+            material.base_color = base;
+            material.emissive = glow;
+        }
+        true
+    });
 }
 
 #[cfg(test)]
@@ -610,5 +718,106 @@ mod tests {
             .filter(|(start, floor)| *floor < 0.2 && start.y > *floor)
             .count();
         assert!(landed > 400, "only {landed} of 1600 drops reach the street");
+    }
+}
+
+#[cfg(test)]
+mod painted_art_tests {
+    use super::*;
+    use crate::weather::{TimeOfDay, Weather};
+    use bevy::ecs::system::RunSystemOnce;
+
+    fn at(time: TimeOfDay) -> Atmosphere {
+        Atmosphere::new(
+            None,
+            Environment {
+                time,
+                weather: Weather::Default,
+            },
+        )
+    }
+
+    /// A painted backdrop in the map's scene darkens with the sky at night
+    /// and comes back unchanged by day. Lit art, a dim display, and unlit
+    /// materials outside the map (a rifle, an effect) keep their colours (#850).
+    #[test]
+    fn painted_map_art_darkens_with_the_sky_at_night() {
+        let mut world = World::new();
+        let mut materials = Assets::<StandardMaterial>::default();
+        let texture = Some(Handle::<Image>::default());
+        let backdrop = materials.add(StandardMaterial {
+            base_color_texture: texture.clone(),
+            unlit: true,
+            ..default()
+        });
+        let glowing = materials.add(StandardMaterial {
+            base_color_texture: texture.clone(),
+            emissive_texture: texture.clone(),
+            emissive: LinearRgba::WHITE,
+            ..default()
+        });
+        let display = materials.add(StandardMaterial {
+            base_color_texture: texture.clone(),
+            emissive_texture: texture.clone(),
+            emissive: LinearRgba::rgb(0.24, 0.24, 0.24),
+            ..default()
+        });
+        let lit = materials.add(StandardMaterial::default());
+        let flash = materials.add(StandardMaterial {
+            unlit: true,
+            ..default()
+        });
+        let sight = materials.add(StandardMaterial {
+            unlit: true,
+            ..default()
+        });
+        world.insert_resource(materials);
+        world.init_resource::<PaintedArt>();
+        world.insert_resource(Sky {
+            now: at(TimeOfDay::Night),
+            ..default()
+        });
+        let map = world.spawn(scene::Scenery(Level::Castle, None)).id();
+        let glb = world.spawn((ChildOf(map), SceneRoot::default())).id();
+        let node = world.spawn(ChildOf(glb)).id();
+        for material in [&backdrop, &glowing, &display, &lit] {
+            world.spawn((ChildOf(node), MeshMaterial3d(material.clone())));
+        }
+        // A muzzle flash built in code under the map, and a rifle's GLB
+        // outside it.
+        world.spawn((ChildOf(map), MeshMaterial3d(flash.clone())));
+        let rifle = world.spawn(SceneRoot::default()).id();
+        world.spawn((ChildOf(rifle), MeshMaterial3d(sight.clone())));
+
+        world.run_system_once(tint_painted_art).unwrap();
+        let materials = world.resource::<Assets<StandardMaterial>>();
+        let night = materials.get(&backdrop).unwrap().base_color.to_linear();
+        assert!(
+            night.red.max(night.green).max(night.blue) < 0.05,
+            "the backdrop stays sunny at night: {night:?}"
+        );
+        assert!(night.blue > night.red, "moonlit blue, not grey: {night:?}");
+        let glow = materials.get(&glowing).unwrap().emissive;
+        assert!(glow.red.max(glow.green).max(glow.blue) < 0.05, "{glow:?}");
+        assert_eq!(materials.get(&glowing).unwrap().base_color, Color::WHITE);
+        assert_eq!(
+            materials.get(&display).unwrap().emissive,
+            LinearRgba::rgb(0.24, 0.24, 0.24)
+        );
+        for kept in [&lit, &flash, &sight] {
+            assert_eq!(materials.get(kept).unwrap().base_color, Color::WHITE);
+        }
+
+        world.resource_mut::<Sky>().now = at(TimeOfDay::Day);
+        world.run_system_once(tint_painted_art).unwrap();
+        let materials = world.resource::<Assets<StandardMaterial>>();
+        let day = materials.get(&backdrop).unwrap().base_color.to_linear();
+        for c in [day.red, day.green, day.blue] {
+            assert!(
+                (c - 1.).abs() < 1e-4,
+                "daylight changes the backdrop: {day:?}"
+            );
+        }
+        assert_eq!(materials.get(&glowing).unwrap().emissive, LinearRgba::WHITE);
     }
 }
