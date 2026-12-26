@@ -27,6 +27,7 @@ world x = -v and z = -u.
 """
 import json
 import math
+import struct
 from pathlib import Path
 
 OUT = Path("assets/maps/temple.map.json")
@@ -354,6 +355,165 @@ def _lerp(p, q, t):
     return tuple(p[i] + (q[i] - p[i]) * t for i in range(3))
 
 
+# --- Cherry wood as one bundled model (#841) ----------------------------------------------------
+# Each near cherry's trunk, limbs and twigs are smooth tubes that taper from
+# a flared foot to fine twig tips and meet without steps or flat cut ends,
+# with furrowed bark and light lenticel bands. One mesh per tree keeps them
+# culled one by one. The model's origin is the world origin.
+CHERRY_WOOD = Path("assets/temple-cherry-wood.glb")
+cherry_wood = []  # per tree: (origin, positions, normals, colours, indices)
+
+
+def _catmull(points, per):
+    """A smooth curve through `points`, `per` steps between each pair."""
+    out = []
+    pts = [points[0]] + list(points) + [points[-1]]
+    for i in range(1, len(pts) - 2):
+        p0, p1, p2, p3 = pts[i - 1], pts[i], pts[i + 1], pts[i + 2]
+        for k in range(per):
+            t = k / per
+            t2, t3 = t * t, t * t * t
+            out.append(tuple(0.5 * (2 * p1[j] + (-p0[j] + p2[j]) * t + (2 * p0[j] - 5 * p1[j] + 4 * p2[j] - p3[j]) * t2
+                                    + (-p0[j] + 3 * p1[j] - 3 * p2[j] + p3[j]) * t3) for j in range(3)))
+    out.append(tuple(points[-1]))
+    return out
+
+
+# The bark's dark grey-brown, in sRGB.
+BARK_SRGB = (80, 66, 60)
+
+
+def _lin(c):
+    """An sRGB byte as the linear byte glTF vertex colours hold."""
+    return round(255 * ((c / 255 + 0.055) / 1.055) ** 2.4)
+
+
+def _norm(v):
+    n = math.sqrt(sum(c * c for c in v)) or 1.0
+    return tuple(c / n for c in v)
+
+
+def _cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def bark_tube(mesh, points, radii, sides, ground_y=None, furrows=0.0):
+    """Sweep a ring of `sides` along the smoothed path through `points`,
+    its radius eased through `radii` (one per point), closed at the tip.
+    Near `ground_y` the foot flares into roots."""
+    pos, nor, col, idx = mesh
+    path = _catmull(points, 4)
+    seg = [math.dist(path[i], path[i + 1]) for i in range(len(path) - 1)]
+    total = sum(seg) or 1.0
+    along = [0.0]
+    for d in seg:
+        along.append(along[-1] + d)
+    # The radius at each knot of the path, eased between the given radii.
+    def radius(f):
+        x = f * (len(radii) - 1)
+        i = min(int(x), len(radii) - 2)
+        t = x - i
+        t = t * t * (3 - 2 * t)
+        return radii[i] + (radii[i + 1] - radii[i]) * t
+    tangent = _norm(tuple(path[1][j] - path[0][j] for j in range(3)))
+    ref = (1.0, 0.0, 0.0) if abs(tangent[1]) > 0.9 else (0.0, 1.0, 0.0)
+    side = _norm(_cross(tangent, ref))
+    first = len(pos)
+    for i, p in enumerate(path):
+        if 0 < i < len(path) - 1:
+            tangent = _norm(tuple(path[i + 1][j] - path[i - 1][j] for j in range(3)))
+        elif i:
+            tangent = _norm(tuple(path[i][j] - path[i - 1][j] for j in range(3)))
+        # Parallel transport keeps the ring from twisting along the limb.
+        side = _norm(tuple(side[j] - tangent[j] * sum(side[k] * tangent[k] for k in range(3)) for j in range(3)))
+        up = _cross(tangent, side)
+        f = along[i] / total
+        r = radius(f)
+        if ground_y is not None:
+            r *= 1 + 0.9 * math.exp(-max(p[1] - ground_y, 0.0) / 0.22)
+        for k in range(sides):
+            a = math.tau * k / sides
+            ring = tuple(math.cos(a) * side[j] + math.sin(a) * up[j] for j in range(3))
+            bump = 1 + furrows * math.sin(7 * a + 2.3 * along[i])
+            pos.append(tuple(p[j] + ring[j] * r * bump for j in range(3)))
+            nor.append(ring)
+            # Dark furrows, with the cherry's pale horizontal lenticels.
+            shade = 0.82 + 0.18 * math.sin(7 * a + 2.3 * along[i]) if furrows else 0.95
+            band = 1.28 if (along[i] / 0.17) % 1 < 0.14 and r > 0.05 else 1.0
+            tip = 1 + 0.25 * f
+            col.append(tuple(_lin(min(255, c * shade * band * tip)) for c in BARK_SRGB) + (255,))
+    rings = len(path)
+    for i in range(rings - 1):
+        for k in range(sides):
+            a, b = first + i * sides + k, first + i * sides + (k + 1) % sides
+            c, d = a + sides, b + sides
+            idx.extend((a, b, c, b, d, c))
+    # A short rounded cap closes the tip.
+    end = path[-1]
+    tip_dir = tangent
+    pos.append(tuple(end[j] + tip_dir[j] * radius(1.0) for j in range(3)))
+    nor.append(tip_dir)
+    col.append(col[-1])
+    apex = len(pos) - 1
+    last = first + (rings - 1) * sides
+    for k in range(sides):
+        idx.extend((last + k, last + (k + 1) % sides, apex))
+
+
+def write_cherry_wood():
+    """Write every near cherry's wood to one GLB: one node and mesh a tree."""
+    blob = bytearray()
+    views, accessors, meshes, nodes = [], [], [], []
+
+    def add(values, fmt, kind, comp, target, minmax=None, normalized=False):
+        while len(blob) % 4:
+            blob.append(0)
+        offset = len(blob)
+        blob.extend(struct.pack("<%d%s" % (len(values), fmt), *values))
+        views.append({"buffer": 0, "byteOffset": offset, "byteLength": len(blob) - offset, "target": target})
+        width = {"SCALAR": 1, "VEC3": 3, "VEC4": 4}[kind]
+        acc = {"bufferView": len(views) - 1, "componentType": comp, "count": len(values) // width, "type": kind}
+        if minmax:
+            acc["min"], acc["max"] = minmax
+        if normalized:
+            acc["normalized"] = True
+        accessors.append(acc)
+        return len(accessors) - 1
+
+    for n, (origin, pos, nor, col, idx) in enumerate(cherry_wood):
+        local = [tuple(p[j] - origin[j] for j in range(3)) for p in pos]
+        flat = [round(c, 4) for p in local for c in p]
+        lo = [min(p[j] for p in local) for j in range(3)]
+        hi = [max(p[j] for p in local) for j in range(3)]
+        attrs = {
+            "POSITION": add(flat, "f", "VEC3", 5126, 34962, (lo, hi)),
+            "NORMAL": add([round(c, 4) for v in nor for c in v], "f", "VEC3", 5126, 34962),
+            "COLOR_0": add([c for v in col for c in v], "B", "VEC4", 5121, 34962, normalized=True),
+        }
+        meshes.append({"name": f"Cherry {n}", "primitives": [{"attributes": attrs, "indices": add(idx, "I", "SCALAR", 5125, 34963), "material": 0}]})
+        nodes.append({"name": f"Cherry {n}", "mesh": n, "translation": [r4(c) for c in origin]})
+    doc = {
+        "asset": {"version": "2.0", "generator": "First Contact original scene models"},
+        "scene": 0,
+        "scenes": [{"nodes": list(range(len(nodes)))}],
+        "nodes": nodes,
+        "meshes": meshes,
+        "materials": [{"name": "Cherry bark", "pbrMetallicRoughness": {"baseColorFactor": [1, 1, 1, 1], "metallicFactor": 0.0, "roughnessFactor": 0.93}}],
+        "accessors": accessors,
+        "bufferViews": views,
+        "buffers": [{"byteLength": len(blob)}],
+    }
+    text = json.dumps(doc, separators=(",", ":")).encode()
+    text += b" " * (-len(text) % 4)
+    while len(blob) % 4:
+        blob.append(0)
+    out = struct.pack("<III", 0x46546C67, 2, 28 + len(text) + len(blob))
+    out += struct.pack("<II", len(text), 0x4E4F534A) + text
+    out += struct.pack("<II", len(blob), 0x004E4942) + bytes(blob)
+    CHERRY_WOOD.write_bytes(out)
+    return sum(len(t[4]) for t in cherry_wood) // 3
+
+
 def blossom_puff(p, s, shade, r):
     """One small, lumpy cluster of blossom. Shade 0 is the underside of the
     crown (deeper pink, as if in its own shadow), 1 its sunlit top."""
@@ -390,12 +550,15 @@ def cherry(u, v, seed, scale=1.0, weeping=False, collide=True, petals=True, far=
     top = (x + 0.2 * s, y + trunk_h, z - 0.1 * s)
     lean = r() * 6.28
     mid = (x + 0.1 * s + 0.22 * s * math.cos(lean), y + 0.5 * trunk_h, z - 0.05 * s + 0.22 * s * math.sin(lean))
+    wood = None
     if not far:
-        # The root flare where the trunk meets the moss.
-        deco("sphere", (x, y + 0.05, z), (0.95 * s, 0.55 * s, 0.85 * s), BRANCH, 0.95, rot=yaw_q(lean),
-             texture="wood")
-        cylinder_between((x, y - 0.2, z), mid, 0.5 * s, BRANCH, 0.95, texture="wood")
-        cylinder_between(mid, top, 0.4 * s, BRANCH, 0.95, texture="wood")
+        # One smooth trunk from a flared, rooted foot through the lean to
+        # the fork, running on a little so the limbs grow out of it (#841).
+        wood = ([], [], [], [])
+        cherry_wood.append(((x, y, z),) + wood)
+        crown = _lerp(mid, top, 1.12)
+        bark_tube(wood, [(x, y - 0.3, z), _lerp((x, y, z), mid, 0.5), mid, top, crown],
+                  [0.27 * s, 0.25 * s, 0.21 * s, 0.17 * s, 0.1 * s], 12, ground_y=y, furrows=0.07)
     else:
         cylinder_between((x, y - 0.2, z), top, 0.45 * s, BRANCH, 0.95)
     if collide:
@@ -424,15 +587,16 @@ def cherry(u, v, seed, scale=1.0, weeping=False, collide=True, petals=True, far=
             cylinder_between(base, p2, 0.2 * s, BRANCH, 0.95)
             puffs += [(p1, 1.3 * s), (p2, 1.5 * s), (_step(p2, a2, 0.3, 0.8 * s), 1.1 * s)]
             continue
-        cylinder_between(base, p1, 0.25 * s, BRANCH, 0.95, texture="wood")
-        cylinder_between(p1, p2, 0.15 * s, BRANCH, 0.95, texture="wood")
+        # Each limb tapers without a step from where it leaves the trunk.
+        bark_tube(wood, [_lerp(mid, base, 0.85), base, p1, p2], [0.15 * s, 0.13 * s, 0.08 * s, 0.045 * s], 8,
+                  furrows=0.04)
         puffs.append(((p1[0], p1[1] + 0.35 * s, p1[2]), 0.85 * s))
         puffs.append(((p2[0], p2[1] + 0.25 * s, p2[2]), 1.1 * s))
         for j in (-1, 1):
             at = a2 + j * (0.45 + 0.35 * r())
             et = -(0.3 + 0.46 * r()) if weeping else -0.18 + 0.98 * r()
             p3 = _step(p2, at, et, (1.0 + 0.6 * r()) * s)
-            cylinder_between(p2, p3, 0.07 * s, BRANCH, 0.95)
+            bark_tube(wood, [_lerp(p1, p2, 0.85), p2, p3], [0.05 * s, 0.038 * s, 0.012 * s], 5)
             # Expose the arching fork between the crown and each tip.
             if not weeping or j == 1:
                 puffs.append((_lerp(p2, p3, 0.55), (0.75 + 0.25 * r()) * s))
@@ -1687,6 +1851,8 @@ for row in range(N):
         xx = -EDGE + col * CELL
         heights.append(round(height(-zz, -xx), 2))
 
+# Every near cherry's wood is one bundled model placed at the origin (#841).
+models.append({"name": "cherry_wood", "pos": [0, 0, 0], "rot": IDENTITY, "scale": [1, 1, 1]})
 m = {
     "schema": 2,
     "id": "temple",
@@ -1737,6 +1903,8 @@ assert sum(s["name"] == "trunk" for s in solids) >= 25
 print(_counts)
 assert len(decorations) <= 6656 and len(models) <= 4096 and len(lights) <= 24, \
     (len(decorations), len(models), len(lights))
+wood_triangles = write_cherry_wood()
 OUT.write_text(json.dumps(m, separators=(",", ":")) + "\n")
+print(f"cherry wood: {len(cherry_wood)} trees, {wood_triangles} triangles, {CHERRY_WOOD.stat().st_size} bytes")
 print(f"solids {len(solids)} decorations {len(decorations)} (bamboo {stalks} + band {band}) "
       f"scenery {len(scenery)} models {len(models)} lights {len(lights)} bytes {OUT.stat().st_size}")
