@@ -1000,6 +1000,33 @@ def parapet(u0, v0, u1, v1, y, h=1.0, t=0.5):
          rot=yaw_q(psi), texture="paving")
 
 
+def ramp_wall(u0, v0, y0, u1, v1, y1, h=1.0, t=0.5, base=LOW, head=0.6):
+    """A ramp's side wall over the drop (#849): its coping climbs with the
+    ramp, h above the ramp surface, which runs from y0 at the head (plan
+    point 0, on the parapet line above) to y1 at the foot (point 1). One box
+    pitched to the slope reaches down to `base` along the whole wall. Its
+    pitched ends lean back by the slope: about 0.2 m over the metre showing at
+    the foot, while the head runs `head` metres on into the terrace corner so
+    no notch opens under the parapet."""
+    (x0, z0), (x1, z1) = W(u0, v0), W(u1, v1)
+    run = math.hypot(x1 - x0, z1 - z0)
+    psi = math.atan2(-(z1 - z0), x1 - x0)
+    theta = math.atan2(y1 - y0, run)
+    rot = q_mul(yaw_q(psi), ROT_Z(theta))
+    dx, dz, slope = (x1 - x0) / run, (z1 - z0) / run, (y1 - y0) / run
+    span = max(y0, y1) - base + h + 0.3  # vertical extent of the box at every point
+    # The body, lengthened uphill by `head`.
+    hx, hz, hy = x0 - dx * head, z0 - dz * head, y0 - slope * head
+    length = math.hypot(run + head, y1 - hy)
+    pos = ((hx + x1) / 2, (hy + y1) / 2 + h - span / 2, (hz + z1) / 2)
+    size = (length, span * math.cos(theta), t)
+    solid("parapet", pos, size, rot, collision_only=True)
+    deco("box", pos, size, WALLSTONE, 0.95, rot=rot, texture=WALLTEX, period=2.8)
+    # The coping between the parapet line and the foot.
+    deco("box", ((x0 + x1) / 2, (y0 + y1) / 2 + h + 0.06, (z0 + z1) / 2),
+         (math.hypot(run, y1 - y0) + 0.1, 0.12, t + 0.1), STONE_DARK, 0.9, rot=rot, texture="paving")
+
+
 def railing(u0, v0, u1, v1, y, h=1.05):
     """An iron railing on stone posts (players cannot climb it)."""
     (x0, z0), (x1, z1) = W(u0, v0), W(u1, v1)
@@ -1275,13 +1302,19 @@ for v0 in (15.7, 20.3):
     parapet(30 - 15 * TREAD, v0, 30, v0, MID)
 for u0 in (-30.3, -24.7):
     parapet(u0, -40 - 10 * TREAD, u0, -40.3, LOW, h=0.9)
-# The ramps' own side walls over the drop.
-for v0 in (-5.8, 1.8):
-    parapet(30.2, v0, 48, v0, LOW, h=1.2 + 0.0)
-for u0 in (-0.3, 10.3):
-    parapet(u0, -58, u0, -40.5, LOW, h=1.2)
-for u0 in (-64.3, -55.7):
-    parapet(u0, -56, u0, -40.5, LOW, h=1.2)
+# The ramps' own side walls over the drop, their coping climbing with each
+# ramp to meet the parapet at its head (#849).
+def on_ramp(a, a_top, a_foot):
+    """The surface height of a MID-to-LOW ramp at a along its axis."""
+    return MID + (LOW - MID) * (a - a_top) / (a_foot - a_top)
+
+
+for v0 in (-5.8, 1.8):  # R3, from u = 29.8 (MID) to 48 (LOW)
+    ramp_wall(29.7, v0, on_ramp(29.7, 29.8, 48), 48, v0, LOW)
+for u0 in (-0.3, 10.3):  # R1, from v = -40.2 (MID) to -58 (LOW)
+    ramp_wall(u0, -40.3, on_ramp(-40.3, -40.2, -58), u0, -58, LOW)
+for u0 in (-64.3, -55.7):  # R2, from v = -40.2 (MID) to -56 (LOW)
+    ramp_wall(u0, -40.3, on_ramp(-40.3, -40.2, -56), u0, -56, LOW)
 
 # --- The fork: the yellow house, the gate tower and the clocktower ----------------------------
 
