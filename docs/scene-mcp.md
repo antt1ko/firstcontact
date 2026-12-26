@@ -9,8 +9,15 @@ decorations do not stop the ray.
 ## F1 agent preferences
 
 Open **F1 → Agent** and choose **Apply** to save the settings on this computer.
-The desktop Designer listener uses these choices. Launching the regular game
-alone does not start a CLI agent.
+The desktop Designer listener uses these choices. On macOS, the regular client (including browser joins) runs an optional
+personal executable at `~/Library/Application Support/firstcontact/start-agent`
+when the server grants this client editing or when you first open F7 offline.
+Without that executable the client starts no agent. F7 hides the panel without
+ending the session. Revoking the grant, disconnecting or quitting closes the
+hook’s stdin. The hook must exit on EOF. It receives a private mailbox in
+`FC_DESIGN_DIR` and the selected map, agent and preload choice in
+`FC_DESIGN_MAP`, `FC_DESIGN_AGENT` and `FC_DESIGN_PRELOAD`. A client launched by
+an external MCP bridge keeps using that bridge. Keep CLI policies personal.
 
 - **Default agent** selects Codex or Claude. Ctrl+P or Cmd+P in F7 temporarily switches agents.
 - **Design guide** prepares the selected agent on the next launch or waits until the first request. Preparing at launch uses one turn.

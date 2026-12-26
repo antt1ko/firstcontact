@@ -189,15 +189,21 @@ class Bridge(socketserver.StreamRequestHandler):
             return
 
 
-def serve(map_name):
+def serve(map_name, owner=None):
+    """Use a running client's private mailbox when started by its local hook."""
+    global game, directory
     path = session_file()
     path.parent.mkdir(parents=True, exist_ok=True)
     with socketserver.TCPServer(("127.0.0.1", 0), Bridge) as server:
         server.token = secrets.token_urlsafe(32)
         server.timeout = 0.5
-        result = start_design(map_name)
-        if "error" in result:
-            raise SystemExit(result["error"])
+        if owner is None:
+            result = start_design(map_name)
+            if "error" in result:
+                raise SystemExit(result["error"])
+        else:
+            game = owner
+            directory = Path(os.environ["FC_DESIGN_DIR"])
         session = {"port": server.server_address[1], "token": server.token}
         with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as f:
             json.dump(session, f)

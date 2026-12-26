@@ -162,6 +162,10 @@ pub(in super::super) struct Studio {
     right_cmd_tap: bool,
     #[cfg(target_os = "macos")]
     dialog: Option<(u64, std::thread::JoinHandle<Option<String>>)>,
+    #[cfg(target_os = "macos")]
+    listener: Option<std::process::Child>,
+    #[cfg(target_os = "macos")]
+    listener_enabled: bool,
     dir: Option<PathBuf>,
     profiles: Vec<String>,
     profile: usize,
@@ -188,6 +192,10 @@ pub(in super::super) struct Studio {
 impl Default for Studio {
     fn default() -> Self {
         Self {
+            #[cfg(target_os = "macos")]
+            listener: None,
+            #[cfg(target_os = "macos")]
+            listener_enabled: false,
             dir: std::env::var_os("FC_DESIGN_DIR").map(PathBuf::from),
             #[cfg(target_os = "macos")]
             right_cmd_tap: false,
@@ -223,6 +231,84 @@ impl Default for Studio {
     }
 }
 impl Studio {
+    #[cfg(target_os = "macos")]
+    fn sync_listener(
+        &mut self,
+        enabled: bool,
+        start: bool,
+        map: &str,
+        agent: settings::AgentSettings,
+    ) {
+        use std::{
+            os::unix::fs::DirBuilderExt,
+            process::{Command, Stdio},
+        };
+        if let Some(child) = self.listener.as_mut() {
+            if enabled && child.try_wait().ok().flatten().is_none() {
+                return;
+            }
+            // Closing stdin also happens if the game exits unexpectedly.
+            let mut child = self.listener.take().unwrap();
+            drop(child.stdin.take());
+            let dir = self.dir.take();
+            std::thread::spawn(move || {
+                let _ = child.wait();
+                if let Some(dir) = dir {
+                    let _ = fs::remove_dir_all(dir);
+                }
+            });
+            self.profiles.clear();
+            self.preferred_claude = None;
+            if enabled {
+                self.status = "Agent stopped. Check listener.err and reopen F7.".into();
+                self.brief.clear();
+                self.ticket += 1;
+            }
+            return;
+        }
+        // Never start a second listener for an externally launched MCP session.
+        if !enabled || !start || self.dir.is_some() {
+            return;
+        }
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let hook = PathBuf::from(home).join("Library/Application Support/firstcontact/start-agent");
+        if !hook.is_file() {
+            return;
+        }
+        let Ok(id) = getrandom::u64() else { return };
+        let dir = std::env::temp_dir().join(format!("fc-editor-{id:016x}"));
+        if fs::DirBuilder::new().mode(0o700).create(&dir).is_err() {
+            return;
+        }
+        match Command::new(hook)
+            .env("FC_DESIGN_DIR", &dir)
+            .env("FC_DESIGN_MAP", map)
+            .env(
+                "FC_DESIGN_PRELOAD",
+                if agent.skip_preload { "0" } else { "1" },
+            )
+            .env(
+                "FC_DESIGN_AGENT",
+                if agent.claude { "Claude" } else { "Codex" },
+            )
+            .stdin(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => {
+                self.listener = Some(child);
+                self.dir = Some(dir);
+                self.profiles = vec!["Codex".into(), "Claude".into()];
+                self.profile = usize::from(agent.claude);
+            }
+            Err(_) => {
+                let _ = fs::remove_dir(dir);
+                self.status = "Could not start the local design agent".into();
+            }
+        }
+    }
+
     fn receive(&mut self) -> Option<Request> {
         let dir = self.dir.as_ref()?;
         if self.poll.elapsed() < Duration::from_millis(50) {
@@ -238,7 +324,10 @@ impl Studio {
         serde_json::from_slice(&data).ok()
     }
     fn reply(&self, id: u64, result: Value) -> std::io::Result<()> {
-        let dir = self.dir.as_ref().unwrap();
+        let dir = self
+            .dir
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("Editor stopped"))?;
         let tmp = dir.join("reply.tmp");
         fs::write(&tmp, json!({"id":id,"result":result}).to_string())?;
         fs::rename(tmp, dir.join("reply"))
@@ -907,6 +996,15 @@ pub(in super::super) fn update(
             editor.open = true;
             editor.designing = true;
         }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let granted = link.is_some() && allowed;
+        let offline = link.is_none() && editor.session.is_some();
+        let enabled = granted || (offline && (studio.listener_enabled || editor.designing));
+        let start = enabled && (!studio.listener_enabled || (pin && editor.designing));
+        studio.listener_enabled = enabled;
+        studio.sync_listener(enabled, start, &map.5.name, agent);
     }
     dock.display = if editor.designing {
         Display::Flex
