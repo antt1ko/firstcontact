@@ -6019,6 +6019,56 @@ mod waldau_tests {
     }
 
     #[test]
+    fn the_ramp_side_walls_climb_with_the_ramps_over_the_drop() {
+        let (file, map) = waldau();
+        // Each ramp from its MID head to its LOW foot along one plan axis:
+        // (head, foot) on the axis, the other coordinate, the half width,
+        // and whether the axis is `u` (#849).
+        for (head, foot, across, half, along_u) in [
+            (29.8, 48., -2., 3.5, true),    // R3: the lower road down to the river
+            (-40.2, -58., 5., 5., false),   // R1: the promenade ramp
+            (-40.2, -56., -60., 4., false), // R2: the west lane to the lake
+        ] {
+            for side in [-1.0f32, 1.] {
+                for t in [0.15f32, 0.5, 0.85] {
+                    let a = head + (foot - head) * t;
+                    let at = |off: f32| {
+                        let o = across + side * off;
+                        if along_u { plan(a, o) } else { plan(o, a) }
+                    };
+                    let (x, z) = at(half - 0.5);
+                    let surface = map.surface_height(x, z).unwrap();
+                    let expect = MID + (LOW - MID) * t;
+                    assert!(
+                        (surface - expect).abs() < 0.1,
+                        "on the ramp at {a}: {surface}"
+                    );
+                    let (ox, oz) = at(half + 1.);
+                    let out = vec3(ox - x, 0., oz - z).normalize();
+                    // Shots and walkers over the open side meet the wall.
+                    for rise in [0.4, 0.9] {
+                        let hit = map.ray(vec3(x, surface + rise, z), out, 1.2);
+                        assert!(
+                            hit.is_some_and(|h| h.name == "parapet"),
+                            "side {side} at {a}, {rise} m up: {hit:?}"
+                        );
+                    }
+                    // And the wall is drawn there, not just collision.
+                    let (wx, wz) = at(half + 0.3);
+                    let p = vec3(wx, surface + 0.7, wz);
+                    assert!(
+                        file.decorations.iter().any(|d| {
+                            let local = Quat::from_array(d.rot).inverse() * (p - Vec3::from(d.pos));
+                            local.abs().cmple(Vec3::from(d.size) / 2.).all()
+                        }),
+                        "no wall drawn at side {side}, {a}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_winery_stairs_are_the_steep_shortcut() {
         let (file, _) = waldau();
         // Find the longest single flight: its steps rise 0.3 m on 0.32 m treads.
