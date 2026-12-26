@@ -21,6 +21,7 @@ impl<'a> Batches<'a> {
     pub fn collect(&mut self, prop: &'a Decoration) -> bool {
         let m = &prop.material;
         if m.texture.is_some()
+            || prop.shape == Shape::Culm
             || m.emissive.is_some()
             || m.opacity.unwrap_or(1.) != 1.
             || m.metallic != 0.
@@ -123,6 +124,7 @@ impl<'a> Batches<'a> {
                             Shape::Box => tiled.as_ref().unwrap_or(&cube),
                             Shape::Cylinder => &cylinders[level],
                             Shape::Sphere => &spheres[level],
+                            Shape::Culm => unreachable!("culms are drawn alone"),
                         };
                         let transform =
                             Transform::from_translation(Vec3::from_array(p.pos) - center)

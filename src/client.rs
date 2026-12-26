@@ -90,6 +90,8 @@ mod spectate;
 #[path = "view_finish.rs"]
 mod view_finish;
 use crate::{net, sim};
+#[path = "bamboo.rs"]
+mod bamboo;
 #[path = "cache_settings.rs"]
 mod cache_settings;
 #[path = "facade_batches.rs"]
