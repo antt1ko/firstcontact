@@ -5969,6 +5969,36 @@ mod oasis_tests {
     }
 
     #[test]
+    fn house_floors_stand_clear_of_the_sand_so_it_never_shows_through() {
+        // #868: a floor flush with the levelled sand z-fought it, so patches
+        // of desert broke up the tiled floor inside every house.
+        let (file, map) = oasis();
+        let terrain = map.5.terrain.as_ref().unwrap();
+        let floors: Vec<_> = file.solids.iter().filter(|s| s.name == "floor").collect();
+        assert_eq!(floors.len(), 6, "three houses a side");
+        for s in floors {
+            let top = s.pos[1] + s.size[1] / 2.;
+            // The slab runs under the walls; check the floor players see.
+            let (hx, hz) = (s.size[0] / 2. - 0.35, s.size[2] / 2. - 0.35);
+            for i in 0..=40 {
+                for j in 0..=40 {
+                    let x = s.pos[0] - hx + 2. * hx * i as f32 / 40.;
+                    let z = s.pos[2] - hz + 2. * hz * j as f32 / 40.;
+                    let sand = terrain.sample(x, z).unwrap().0;
+                    assert!(
+                        top - sand >= 0.02,
+                        "sand at {sand} under the floor top {top} at ({x}, {z})"
+                    );
+                }
+            }
+            // Players still walk onto the floor and stand up inside.
+            let feet = vec3(s.pos[0], top, s.pos[2]);
+            assert_eq!(map.ground_surface(feet), Some("floor"), "at {feet}");
+            assert!(map.fits(feet, STAND_HEIGHT), "no room at {feet}");
+        }
+    }
+
+    #[test]
     fn oasis_is_a_clear_moonlit_night() {
         let (file, _) = oasis();
         let env = file.environment.unwrap();

@@ -331,6 +331,7 @@ def height(u, v):
 # --- Buildings -----------------------------------------------------------------------------
 
 WALL_T = 0.45
+FLOOR_TOP = 0.03  # house floors, just above the levelled sand
 
 
 SHUTTER = 0x4D6E6B  # faded teal paint, the village's one accent colour
@@ -450,7 +451,9 @@ def house(u, v, lu, lv, h, color, doors, windows, collapsed=False, lamp=False, g
         holes_k = [(length / 2 + o, w, lo, hi) for o, w, lo, hi in holes[k]]
         wall(f, a0, b0, a1, b1, -0.5, h, color, holes_k, inside=(0.0, 0.0), skin=True)
     # Floor of packed earth, and a roof slab with a parapet and beam ends.
-    fbox(f, "floor", 0, -0.05, 0, lv - 0.2, 0.1, lu - 0.2, SANDSTONE)
+    # The floor stands 3 cm proud of the levelled pad (y = 0): flush with the
+    # sand it z-fought the terrain, which broke through in patches (#868).
+    fbox(f, "floor", 0, FLOOR_TOP - 0.05, 0, lv - 0.2, 0.1, lu - 0.2, SANDSTONE)
     roof_y = h - 0.15
     if collapsed:
         # Half the roof has fallen in; its timbers and earth lie inside.
