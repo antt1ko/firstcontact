@@ -46,7 +46,7 @@ impl Rustle {
     pub fn new(prop: &Decoration, sway: Sway) -> Self {
         let rest = Transform::from_translation(Vec3::from_array(prop.pos))
             .with_rotation(Quat::from_array(prop.rot))
-            .with_scale(Vec3::from_array(prop.size));
+            .with_scale(Vec3::from_array(prop.mesh_scale()));
         let half = rest.rotation * Vec3::Y * (prop.size[1].abs() * 0.5);
         let (pivot, tip) = match sway {
             Sway::Stem => (rest.translation - half, rest.translation + half),

@@ -660,44 +660,47 @@ def cherry(u, v, seed, scale=1.0, weeping=False, collide=True, petals=True, far=
                       "height": r4(trunk_h + 0.6 * scale)})
 
 
-def culm(p0, p1, d, color):
-    """A bamboo stalk: the culm texture once round it and one internode
-    every INTERNODE metres along it, so its nodes show (#767)."""
-    length = math.dist(p0, p1)
-    cylinder_between(p0, p1, d, color, 0.76, texture="bamboo", repeats=(1, max(1, math.ceil(length / INTERNODE)), 1),
-                     sway="stem")
+def frame_q(x, y):
+    """The rotation taking +X and +Y onto the orthonormal axes x and y."""
+    z = _cross(x, y)
+    m00, m11, m22 = x[0], y[1], z[2]
+    tr = m00 + m11 + m22
+    if tr > 0:
+        s = math.sqrt(tr + 1.0) * 2
+        q = ((y[2] - z[1]) / s, (z[0] - x[2]) / s, (x[1] - y[0]) / s, 0.25 * s)
+    elif m00 > m11 and m00 > m22:
+        s = math.sqrt(1.0 + m00 - m11 - m22) * 2
+        q = (0.25 * s, (y[0] + x[1]) / s, (z[0] + x[2]) / s, (y[2] - z[1]) / s)
+    elif m11 > m22:
+        s = math.sqrt(1.0 + m11 - m00 - m22) * 2
+        q = ((y[0] + x[1]) / s, 0.25 * s, (z[1] + y[2]) / s, (z[0] - x[2]) / s)
+    else:
+        s = math.sqrt(1.0 + m22 - m00 - m11) * 2
+        q = ((z[0] + x[2]) / s, (z[1] + y[2]) / s, 0.25 * s, (x[1] - y[0]) / s)
+    return [r4(c) for c in q]
 
 
-def leaf_sprays(tip, a, k, drops=(0.3, 1.2, 2.2), base=None):
-    """Drooping branches of narrow leaves down the top of a bamboo stalk:
-    thin cut-out cards hung from the stalk, each turned outwards and tipped
-    a little so they also read from below (#767). `drops` are how far
-    below the tip each hangs; with the stalk's `base` they hang on the
-    stalk itself even where it leans (#791)."""
-    for j, drop in enumerate(drops):
-        side = a + j * 2.1 + k
-        # Slender fans at varied angles keep daylight between leaves.
-        size = 2.45 - 0.21 * j + 0.24 * math.sin(side * 3)
-        width = size * (0.67 + 0.12 * math.cos(side))
-        tilt = (0.44 + 0.17 * ((k + j) % 3)) * (1 if (k + j) % 2 else -1)
-        at = tip
-        if base is not None:
-            f = drop / max(tip[1] - base[1], 1.0)
-            at = tuple(tip[i] + (base[i] - tip[i]) * f for i in range(3))
-        top = (at[0] + 0.1 * math.cos(side), tip[1] - drop, at[2] + 0.1 * math.sin(side))
-        rot = q_mul(yaw_q(-side), axis_q((1, 0, 0), tilt))
-        # The branch's twig starts at the top centre of the card and arches
-        # outwards, so the card hangs from the stalk by that edge.
-        down = q_rot(rot, (0.0, -size / 2, 0.0))
-        deco("box", (top[0] + down[0], top[1] + down[1], top[2] + down[2]),
-             (width, size, 0.01), BAMBOO_LEAF[(k + j) % 3], 0.75, rot=rot, texture="bamboo_leaf",
-             repeats=(1, 1, 1), sway="hang")
+def culm(foot, axis, h, d, color, out):
+    """A whole bamboo culm (#840): one decoration that the game draws as a
+    stalk tapering from its foot to a whip-thin tip, rising along `axis`
+    and arching over towards the horizontal direction `out`, with its
+    leaf sprays hung all the way up the arch. Its texture goes once round
+    and shows a node every internode (#767). Heights and diameters come
+    in steps so that culms share their meshes."""
+    h = max(0.25, round(h * 4) / 4)
+    d = round(d, 2)
+    y = _norm(axis)
+    x = _norm(tuple(o - y[i] * sum(a * b for a, b in zip(out, y)) for i, o in enumerate(out)))
+    mid = tuple(foot[i] + y[i] * h / 2 for i in range(3))
+    deco("culm", mid, (d, h, d), color, 0.76, rot=frame_q(x, y), texture="bamboo",
+         repeats=(1, max(1, math.ceil(h / INTERNODE)), 1), sway="stem")
 
 
 def bamboo_grove(u, v, radius, count, seed, keep=lambda u, v: True):
     """A clump of bamboo: decorations only, so bullets pass through and
     the stalks hide rather than protect."""
     r = rand_stream(seed)
+    arch = rand_stream(seed + 840)  # its own stream keeps the culms where they stood
     placed = 0
     tries = 0
     while placed < count and tries < count * 4:
@@ -714,18 +717,16 @@ def bamboo_grove(u, v, radius, count, seed, keep=lambda u, v: True):
         # paths between groves lie in dappled shade. In world space the
         # angle `a` turns the other way, so lean along W of the offset.
         out = rr / max(radius, 0.1)
-        lean = 0.03 + (0.1 + 0.12 * r()) * out
+        lean = 0.02 + (0.06 + 0.08 * r()) * out
         ox, oz = W(math.cos(a), math.sin(a))
-        tip = (x + ox * h * lean, y + h, z + oz * h * lean)
-        culm((x, y, z), tip, 0.07 + 0.05 * r(), BAMBOO[placed % len(BAMBOO)])
-        # Every stalk carries leaves (#791): alternately two branches, one
-        # high and one lower down, or a single one somewhere between, so the
-        # grove has no bare poles and the foliage reaches down the stalks.
-        if placed % 2 == 0:
-            drops = (0.2 + 0.3 * r(), 2.0 + 0.96 * r())
-        else:
-            drops = (0.18 + 1.28 * r(),)
-        leaf_sprays(tip, a, placed, drops, (x, y, z))
+        # Each culm arches out over the gap too; inner ones any way.
+        b = a + (1 - out) * (arch() - 0.5) * 4.0
+        bx, bz = W(math.cos(b), math.sin(b))
+        culm((x, y, z), (ox * lean, 1.0, oz * lean), h, 0.07 + 0.05 * r(), BAMBOO[placed % len(BAMBOO)],
+             (bx, 0.0, bz))
+        # Draws the old spray drops took, so every culm stands where it did.
+        for _ in range(2 if placed % 2 == 0 else 1):
+            r()
         placed += 1
     return placed
 
@@ -1707,6 +1708,7 @@ for k, (u, v, rad) in enumerate(grove_sites):
 # The impassable thickets round the edge: a dense band of bamboo on the
 # embankment, with an invisible bank behind it.
 r = rand_stream(4242)
+arch = rand_stream(4242 + 840)
 band = 0
 for side in range(4):
     for k in range(int(2 * (HALF + 8) / 0.95)):
@@ -1718,13 +1720,14 @@ for side in range(4):
         x, z = W(u, v)
         y = ground(u, v) - 0.2
         h = 7.0 + 5.0 * r()
-        tip = (x + 0.3 * (r() - 0.5), y + h, z + 0.3 * (r() - 0.5))
+        axis = (0.3 * (r() - 0.5) / h, 1.0, 0.3 * (r() - 0.5) / h)
         d = 0.08 + 0.05 * r()
         if (k % 8 == 5 and depth > HALF + 3.5) or (k % 8 == 1 and depth > HALF + 5.0):
-            continue  # a bare stalk in the back rank, lost in the thicket
-        culm((x, y, z), tip, d, BAMBOO[k % len(BAMBOO)])
-        if k % 4 == 0:
-            leaf_sprays((x, y + h, z), k * 0.7, k)
+            continue  # a gap in the back rank, lost in the thicket
+        # The thicket arches in over the garden, give or take.
+        inward = (math.pi, 0.0, -math.pi / 2, math.pi / 2)[side] + 1.6 * (arch() - 0.5)
+        ix, iz = W(math.cos(inward), math.sin(inward))
+        culm((x, y, z), axis, h, d, BAMBOO[k % len(BAMBOO)], (ix, 0.0, iz))
         band += 1
 for (pos, size) in (((-HALF - 0.5, 0), (1.0, 2 * HALF + 2)), ((HALF + 0.5, 0), (1.0, 2 * HALF + 2)),
                     ((0, -HALF - 0.5), (2 * HALF + 2, 1.0)), ((0, HALF + 0.5), (2 * HALF + 2, 1.0))):
@@ -1921,15 +1924,13 @@ assert len(falls) <= 64, len(falls)
 _pink = set(BLOSSOM)
 _counts = {
     "blossom": sum(d["material"].get("texture") == "cherry_spray" and d["material"]["color"] in _pink for d in decorations),
-    "stalks": sum(d.get("sway") == "stem" and d["shape"] == "cylinder" for d in decorations),
-    "sprays": sum(d.get("sway") == "hang" and d["material"].get("texture") == "bamboo_leaf" for d in decorations),
+    "stalks": sum(d.get("sway") == "stem" and d["shape"] == "culm" for d in decorations),
     "swaying": sum("sway" in d for d in decorations),
     "cascades": sum(d["shape"] == "box" and d["material"].get("texture") == "cherry_trail" and d["size"][1] > 1
                     and d["material"]["color"] in _pink and d.get("sway") == "hang" for d in decorations),
 }
 assert _counts["cascades"] >= 20, _counts
-assert _counts["blossom"] >= 100 and _counts["stalks"] >= 1500 and _counts["sprays"] >= 2000 \
-    and _counts["swaying"] >= 4000, _counts
+assert _counts["blossom"] >= 100 and _counts["stalks"] >= 1500 and _counts["swaying"] >= 1800, _counts
 assert not any(d["shape"] == "sphere" and d.get("sway") == "hang" for d in decorations)
 assert sum(s["name"] == "trunk" for s in solids) >= 25
 print(_counts)

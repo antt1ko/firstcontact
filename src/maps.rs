@@ -453,6 +453,12 @@ pub enum Shape {
     Box,
     Cylinder,
     Sphere,
+    /// A whole bamboo culm with its leaves (#840). `size` is its foot
+    /// diameter, height and foot diameter; `rot` turns +Y onto the line it
+    /// rises along from its foot and +X towards the side it arches over
+    /// to. The client draws a tapering, smoothly curving stalk in metres,
+    /// so `size` does not scale the mesh.
+    Culm,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -522,6 +528,18 @@ pub struct Decoration {
     /// decorations never stop rounds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sway: Option<Sway>,
+}
+
+impl Decoration {
+    /// The scale of the decoration's unit mesh. Culms are modelled to
+    /// their size already.
+    pub fn mesh_scale(&self) -> [f32; 3] {
+        if self.shape == Shape::Culm {
+            [1.; 3]
+        } else {
+            self.size
+        }
+    }
 }
 
 /// Where a swaying decoration is fixed (#758).
@@ -6742,7 +6760,7 @@ mod temple_tests {
         let stalks = file
             .decorations
             .iter()
-            .filter(|d| matches!(d.shape, Shape::Cylinder) && d.size[0] < 0.13 && d.size[1] > 6.)
+            .filter(|d| matches!(d.shape, Shape::Culm) && d.size[0] < 0.14 && d.size[1] > 6.)
             .count();
         assert!(stalks >= 1200, "{stalks} bamboo stalks");
         // A mossy boulder and a fallen log stop them.
@@ -6777,9 +6795,8 @@ mod temple_tests {
     #[test]
     fn bamboo_flowers_and_hanging_blossom_sway_while_wood_and_stone_stand_still() {
         let (file, map) = temple();
-        let stalk = |d: &Decoration| {
-            matches!(d.shape, Shape::Cylinder) && d.size[0] < 0.13 && d.size[1] > 6.
-        };
+        let stalk =
+            |d: &Decoration| matches!(d.shape, Shape::Culm) && d.size[0] < 0.14 && d.size[1] > 6.;
         let strand = |d: &Decoration| {
             matches!(d.shape, Shape::Box)
                 && d.material.texture == Some(Texture::CherryTrail)
@@ -6801,7 +6818,7 @@ mod temple_tests {
         };
         assert!(all(&|d| d.material.texture.is_some() && !flexible(d), None));
         let swaying = file.decorations.iter().filter(|d| d.sway.is_some()).count();
-        assert!(swaying >= 4000, "{swaying} swaying growths");
+        assert!(swaying >= 1800, "{swaying} swaying growths");
         // Swaying is only visual: the same round still crosses the grove,
         // and the hard cover is untouched.
         let y = ground(&map, 33., 20., 5.).max(ground(&map, 47., 20., 5.)) + 1.2;
@@ -6821,20 +6838,25 @@ mod temple_tests {
         assert_eq!(map.5.petals, file.petals);
     }
 
-    /// Feedback on #767: the groves read as plain green poles topped with
-    /// round discs. Every stalk now shows nodes and carries sprays of
-    /// narrow leaves hung from it.
+    /// Feedback on #767 and #840: the groves read as plain green poles,
+    /// then as straight even poles hung with a few big cards. Every culm
+    /// is now one culm decoration, drawn as a tapering arch carrying its
+    /// own leaves, with a node every internode. No separate leaf cards
+    /// hang in the groves any more.
     #[test]
-    fn temple_bamboo_has_jointed_stalks_and_hanging_sprays_of_narrow_leaves() {
+    fn temple_bamboo_is_whole_culms_that_show_nodes_and_arch_out() {
         let (file, _) = temple();
-        let stalks: Vec<_> = file
+        let culms: Vec<_> = file
             .decorations
             .iter()
-            .filter(|d| d.sway == Some(Sway::Stem) && matches!(d.shape, Shape::Cylinder))
+            .filter(|d| d.shape == Shape::Culm)
             .collect();
-        assert!(stalks.len() >= 1500, "{} stalks", stalks.len());
-        for d in &stalks {
+        assert!(culms.len() >= 1500, "{} culms", culms.len());
+        let mut out = 0;
+        for d in &culms {
             assert_eq!(d.material.texture, Some(Texture::Bamboo));
+            assert_eq!(d.sway, Some(Sway::Stem), "a culm sways from its foot");
+            assert_eq!(d.mesh_scale(), [1.; 3]);
             // Once round the stalk, one internode every 25-40 cm along it.
             let [round, along, _] = d.texture_repeats.expect("tiled culm");
             assert_eq!(round, 1.);
@@ -6843,70 +6865,30 @@ mod temple_tests {
                 along.fract() == 0. && (0.25..0.4).contains(&internode),
                 "{internode} m between nodes"
             );
-        }
-        // No round blobs hang anywhere any more: the leaves are thin
-        // cut-out cards of the leaf spray.
-        let hanging: Vec<_> = file
-            .decorations
-            .iter()
-            .filter(|d| {
-                d.sway == Some(Sway::Hang)
-                    && d.material.texture.is_some()
-                    && d.material.texture != Some(Texture::CherryTrail)
-            })
-            .collect();
-        assert!(
-            file.decorations
-                .iter()
-                .all(|d| !(matches!(d.shape, Shape::Sphere) && d.sway == Some(Sway::Hang))),
-            "a swaying round blob"
-        );
-        assert!(hanging.len() >= 2000, "{} leaf sprays", hanging.len());
-        // Each stalk as its (top, base): they lean, so a card lower down
-        // hangs off to the side of the tip.
-        let tops: Vec<(Vec3, Vec3)> = stalks
-            .iter()
-            .map(|d| {
-                let half = Quat::from_array(d.rot) * Vec3::Y * (d.size[1] / 2.);
-                (
-                    Vec3::from_array(d.pos) + half,
-                    Vec3::from_array(d.pos) - half,
-                )
-            })
-            .collect();
-        // A card hangs from a stalk when its top edge is 0.1-3 m below the
-        // tip and within 0.4 m of the stalk at that height.
-        let holds = |&(t, b): &(Vec3, Vec3), top: &Vec3| {
-            let drop = t.y - top.y;
-            let at = t + (b - t) * (drop / (t.y - b.y));
-            (0.1..3.).contains(&drop) && vec2(at.x - top.x, at.z - top.z).length() < 0.4
-        };
-        let mut card_tops = Vec::new();
-        for d in &hanging {
-            assert!(matches!(d.shape, Shape::Box));
-            assert_eq!(d.material.texture, Some(Texture::BambooLeaf));
-            assert_eq!(d.texture_repeats, Some([1., 1., 1.]));
-            assert!(d.size[2] <= 0.02 && d.size[0] >= 1. && d.size[1] >= 1.);
-            // Each card hangs from its top edge, near the top of a stalk.
+            // It rises near the vertical and arches over sideways.
             let rot = Quat::from_array(d.rot);
-            let top = Vec3::from_array(d.pos) + rot * Vec3::Y * (d.size[1] / 2.);
-            assert!(
-                tops.iter().any(|t| holds(t, &top)),
-                "a leaf spray at {top} hangs from no stalk"
-            );
-            card_tops.push(top);
+            assert!((rot * Vec3::Y).y > 0.97, "a culm lying down at {:?}", d.pos);
+            assert!((rot * Vec3::X).y.abs() < 0.25);
+            // Culms on the garden's edge arch in over it.
+            let pos = Vec3::from_array(d.pos);
+            if pos.x.abs().max(pos.z.abs()) > 76. && (rot * Vec3::X).dot(-pos) > 0. {
+                out += 1;
+            }
         }
-        // Most stalks carry leaves (#791): a grove of bare poles with a few
-        // leafy ones read as unfinished. Only the edge thicket thins out.
-        let leafy = tops
+        let edge = culms
             .iter()
-            .filter(|t| card_tops.iter().any(|top| holds(t, top)))
+            .filter(|d| d.pos[0].abs().max(d.pos[2].abs()) > 76.)
             .count();
         assert!(
-            leafy * 5 >= tops.len() * 3,
-            "{leafy} of {} stalks in leaf",
-            tops.len()
+            edge > 300 && out * 10 >= edge * 8,
+            "{out} of {edge} lean in"
         );
+        // Leaves only lie fallen on the moss now: still, flat cards.
+        for d in &file.decorations {
+            if d.material.texture == Some(Texture::BambooLeaf) {
+                assert_eq!(d.sway, None, "a loose leaf card at {:?}", d.pos);
+            }
+        }
         for texture in ["assets/bamboo.png", "assets/bamboo-leaf.png"] {
             let bytes = std::fs::read(bundled(texture)).expect(texture);
             assert!(bytes.starts_with(b"\x89PNG"), "{texture}");

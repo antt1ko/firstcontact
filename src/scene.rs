@@ -2487,6 +2487,7 @@ fn spawn_map_visuals(
     let mut frond = None;
     let mut ridge = None;
     let mut bamboo = None;
+    let mut culms = super::bamboo::Culms::default();
     let mut bloom = None;
     let mut trail = None;
     let mut planters = [None, None];
@@ -2713,6 +2714,8 @@ fn spawn_map_visuals(
             && m.texture == Some(Texture::Sand)
             && prop.size[0] > 30.
             && prop.size[2] > 20.;
+        let culm = (prop.shape == Shape::Culm)
+            .then(|| culms.meshes(&super::bamboo::Culm::new(prop), meshes));
         let mesh = match prop.shape {
             Shape::Box if m.texture == Some(Texture::BambooLeaf) => bamboo
                 .get_or_insert_with(|| meshes.add(bamboo_spray()))
@@ -2810,14 +2813,22 @@ fn spawn_map_visuals(
                 .get_or_insert_with(|| meshes.add(dune_crest()))
                 .clone(),
             Shape::Sphere => sphere.clone(),
+            Shape::Culm => culm.as_ref().expect("culm meshes").0.clone(),
         };
         let mut entity = commands.spawn((
             Mesh3d(mesh),
             MeshMaterial3d(material),
             Transform::from_translation(Vec3::from_array(prop.pos))
                 .with_rotation(Quat::from_array(prop.rot))
-                .with_scale(Vec3::from_array(prop.size)),
+                .with_scale(Vec3::from_array(prop.mesh_scale())),
         ));
+        if let Some((_, _, leaves)) = &culm {
+            // The leaves ride on the culm, so they sway with it.
+            let leaf = culms.leaf(materials, || {
+                load_repeating_texture(assets, texture_asset_path(&Texture::BambooLeaf))
+            });
+            entity.with_child((Mesh3d(leaves.clone()), MeshMaterial3d(leaf)));
+        }
         let size = Vec3::from_array(prop.size).abs();
         if let Some(cells) = &mut cells {
             cells.add(&mut entity, Vec3::from_array(prop.pos), size.length() * 0.5);
@@ -2835,6 +2846,9 @@ fn spawn_map_visuals(
             Shape::Sphere if dune => None,
             Shape::Sphere => Some((sphere.clone(), far_sphere.clone(), size.max_element())),
             Shape::Box => None,
+            Shape::Culm => culm
+                .as_ref()
+                .map(|(near, far, _)| (near.clone(), far.clone(), size.x)),
         };
         if let Some((near, far, diameter)) = levels {
             entity.insert(MeshDetail {
