@@ -148,6 +148,54 @@ pub fn bounds(shapes: &[Shape]) -> Option<(Vec2, Vec2)> {
     (min.x < max.x && min.y < max.y).then_some((min, max))
 }
 
+/// An invisible barrier at least this tall, at most this thick and at least
+/// this long is part of a map's perimeter fence (#869).
+const FENCE_HEIGHT: f32 = 20.;
+const FENCE_DEPTH: f32 = 3.;
+const FENCE_LENGTH: f32 = 30.;
+
+/// The ground-plane box of a collision-only solid when it is a perimeter
+/// barrier: a tall, thin, long wall that closes one side of the play area.
+pub fn barrier(pose: &Transform, size: Vec3) -> Option<(Vec2, Vec2)> {
+    let (polygon, _, height) = footprint(pose, size);
+    let (lo, hi) = polygon.iter().fold((Vec2::MAX, Vec2::MIN), |(lo, hi), &p| {
+        (lo.min(p), hi.max(p))
+    });
+    let extent = hi - lo;
+    (height >= FENCE_HEIGHT
+        && extent.min_element() <= FENCE_DEPTH
+        && extent.max_element() >= FENCE_LENGTH)
+        .then_some((lo, hi))
+}
+
+/// The play area that perimeter barriers close on all four sides (#869):
+/// the rectangle between their inner faces, or `None` when the map has no
+/// such fence. Terrain maps stretch their dunes and hills past it, so the
+/// fence, not the terrain or the buildings, is where the map ends.
+pub fn fence(barriers: impl IntoIterator<Item = (Vec2, Vec2)>) -> Option<(Vec2, Vec2)> {
+    let barriers: Vec<_> = barriers.into_iter().collect();
+    let (lo, hi) = barriers
+        .iter()
+        .fold((Vec2::MAX, Vec2::MIN), |(a, b), &(lo, hi)| {
+            (a.min(lo), b.max(hi))
+        });
+    let mid = (lo + hi) / 2.;
+    // West and north walls give their far faces, east and south their near.
+    let (mut min, mut max) = (Vec2::MIN, Vec2::MAX);
+    for (lo, hi) in barriers {
+        let centre = (lo + hi) / 2.;
+        // A wall runs along its longer side and closes the other axis.
+        let axis = if hi.x - lo.x < hi.y - lo.y { 0 } else { 1 };
+        if centre[axis] < mid[axis] {
+            min[axis] = min[axis].max(hi[axis]);
+        } else {
+            max[axis] = max[axis].min(lo[axis]);
+        }
+    }
+    (min.cmpgt(Vec2::MIN).all() && max.cmplt(Vec2::MAX).all() && min.cmplt(max).all())
+        .then_some((min, max))
+}
+
 /// One collision face. `built` marks wood, metal or glass.
 pub struct Face {
     pub corners: [Vec3; 3],
@@ -717,6 +765,35 @@ mod tests {
         assert!(broken("99999999999g", 2).is_err(), "huge run");
         assert!(broken("4g", 0).is_err(), "empty grid");
         assert!(broken("2050g", 1025).is_err(), "grid too wide");
+    }
+
+    #[test]
+    fn a_fence_needs_tall_thin_walls_on_all_four_sides() {
+        let wall =
+            |x: f32, z: f32, size: Vec3| barrier(&Transform::from_xyz(x, size.y / 2., z), size);
+        let side = |x: f32, z: f32| {
+            let size = if x != 0. {
+                vec3(1., 40., 82.)
+            } else {
+                vec3(82., 40., 1.)
+            };
+            wall(x, z, size).expect("a perimeter wall")
+        };
+        assert_eq!(wall(0., 0., vec3(1., 8., 82.)), None, "too low");
+        assert_eq!(wall(0., 0., vec3(6., 40., 82.)), None, "a building");
+        assert_eq!(wall(0., 0., vec3(1., 40., 10.)), None, "a pillar");
+        let walls = [
+            side(-40.5, 0.),
+            side(40.5, 0.),
+            side(0., -30.5),
+            side(0., 30.5),
+        ];
+        assert_eq!(
+            fence(walls),
+            Some((vec2(-40., -30.), vec2(40., 30.))),
+            "inner faces"
+        );
+        assert_eq!(fence(walls.into_iter().take(3)), None, "one side open");
     }
 
     #[test]
