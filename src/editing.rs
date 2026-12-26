@@ -250,6 +250,9 @@ pub struct Appearance {
     pub index: usize,
     pub color: Option<u32>,
     pub shape: Option<Shape>,
+    pub texture: Option<Texture>,
+    pub opacity: Option<f32>,
+    pub flat_face: Option<crate::sim::maps::FaceAxis>,
     pub size: Option<[f32; 3]>,
 }
 
@@ -285,6 +288,26 @@ pub fn revised_details(
             }
             next.shape = shape.clone();
         }
+        if let Some(face) = edit.flat_face {
+            use crate::sim::maps::Primitive;
+            let source = match next.shape {
+                Shape::Sphere => Primitive::Sphere,
+                Shape::Cylinder => Primitive::Cylinder,
+                Shape::RoundedCylinder => Primitive::RoundedCylinder,
+                Shape::Half { source, .. } => source,
+                _ => return Err("Choose a curved primitive for a flat cut".into()),
+            };
+            next.shape = Shape::Half { source, face };
+        }
+        if let Some(texture) = &edit.texture {
+            next.material.texture = Some(texture.clone());
+        }
+        if let Some(alpha) = edit.opacity {
+            if !(0.0..=1.0).contains(&alpha) {
+                return Err("Opacity must be 0 to 1".into());
+            }
+            next.material.opacity = Some(alpha);
+        }
         if let Some(size) = edit.size {
             if !size.iter().all(|n| (0.005..=8.).contains(n)) {
                 return Err("Size must be 0.005 to 8 m".into());
@@ -309,6 +332,9 @@ pub struct Detail {
     size: [f32; 3],
     color: u32,
     texture: Option<Texture>,
+    opacity: Option<f32>,
+    #[serde(default)]
+    align_surface: bool,
     #[serde(default)]
     yaw_deg: f32,
 }
@@ -466,14 +492,20 @@ impl EditorSession {
                 if offset.length() > 8. || d.size.iter().any(|v| *v > 8.) {
                     return Err("Keep details within 8 m of the pin".into());
                 }
-                details.push(detail(
-                    d.shape,
-                    hit.point + offset,
-                    d.size,
-                    d.color,
-                    d.texture,
-                    Quat::from_rotation_y(d.yaw_deg.to_radians()),
-                ));
+                let mut center = hit.point + offset;
+                let mut rotation = Quat::from_rotation_y(d.yaw_deg.to_radians());
+                if d.align_surface {
+                    let normal = hit
+                        .normal
+                        .try_normalize()
+                        .ok_or("Pin a surface with a normal")?;
+                    center += normal * (d.size[2] * 0.5 + 0.002);
+                    rotation = Quat::from_rotation_arc(Vec3::Z, normal)
+                        * Quat::from_rotation_z(d.yaw_deg.to_radians());
+                }
+                let mut prop = detail(d.shape, center, d.size, d.color, d.texture, rotation);
+                prop.material.opacity = d.opacity;
+                details.push(prop);
             }
         }
         if replaced.is_empty() && plants.is_empty() && details.is_empty() {
@@ -702,6 +734,20 @@ impl Change {
 }
 
 pub(super) fn preserve(before: &Range, after: &mut Range) {
+    use crate::sim::maps::VisualChange;
+    // A live request changes one category. Growth appends, truncates or
+    // renames entries without shifting any of the other scenery indices.
+    let change = if before.1 != after.1 {
+        let changed = (0..before.1.len().max(after.1.len()))
+            .filter(|&i| before.1.get(i) != after.1.get(i))
+            .collect();
+        VisualChange::Growth(changed)
+    } else if before.5.decorations != after.5.decorations {
+        VisualChange::Details
+    } else {
+        VisualChange::Solids
+    };
+    after.5.live_edit = Some((before.4, change));
     after.set_door_states(&before.door_states());
     after.set_pane_states(&before.pane_states());
     after.set_spin_states(&before.spin_states().states);
@@ -942,7 +988,7 @@ impl Live {
         self.last = Some(std::time::Instant::now());
         if !req.eye.is_finite()
             || !req.forward.is_normalized()
-            || req.eye.distance(player.feet) > 4.
+            || (self.owner.is_some() && req.eye.distance(player.feet) > 4.)
         {
             return Err("Stand near the pin's original viewpoint.".into());
         }

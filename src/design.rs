@@ -168,6 +168,7 @@ pub(in super::super) struct Studio {
     poll: Instant,
     pending: Option<(Instant, Option<u64>)>,
     online: bool,
+    detached: bool,
     offline: Live,
     preview: Option<(Patch, Option<Plan>)>,
     log: Vec<String>,
@@ -179,6 +180,7 @@ pub(in super::super) struct Studio {
     hit: Option<Hit>,
     pose: Value,
     line: String,
+    conversation: Vec<Value>,
     brief: String,
     status: String,
 }
@@ -198,6 +200,7 @@ impl Default for Studio {
             poll: Instant::now(),
             pending: None,
             online: false,
+            detached: false,
             offline: default(),
             preview: None,
             log: vec![],
@@ -211,6 +214,7 @@ impl Default for Studio {
             hit: None,
             pose: Value::Null,
             line: String::new(),
+            conversation: vec![],
             brief: String::new(),
             status: String::new(),
         }
@@ -280,7 +284,11 @@ impl Studio {
             } else if let Some(plant) = &patch.plant {
                 label = format!("Plant {plant}")
             } else if !patch.decorations.is_empty() {
-                label = format!("Change {} details", patch.decorations.len());
+                label = if patch.decorations.len() == 1 {
+                    "Change 1 detail".into()
+                } else {
+                    format!("Change {} details", patch.decorations.len())
+                };
             } else if !patch.parts.is_empty() {
                 label = "Add details".into()
             } else if let Some(kind) = &patch.material {
@@ -310,7 +318,7 @@ impl Studio {
                 .offline(s, map, player, eye, dir, surface, edit)?;
             self.recording = Some((step, label));
             self.finish(map, s);
-            self.status = "Unsaved / F6 tools to save".into();
+            self.status = "Unsaved changes".into();
         }
         self.ticket += 1;
         self.brief.clear();
@@ -337,7 +345,31 @@ impl Studio {
             .target
             .filter(|&i| s.file.solids.get(i).is_some_and(editable));
     }
+    fn remember(&mut self, user: String) {
+        if user.is_empty() {
+            return;
+        }
+        self.conversation
+            .push(json!({"user":user,"assistant":self.status}));
+        if self.conversation.len() > 6 {
+            self.conversation.remove(0);
+        }
+    }
+    fn hide(&mut self, cancel: bool) {
+        self.detached =
+            !cancel && (!self.brief.is_empty() || self.preview.is_some() || self.pending.is_some());
+        if cancel {
+            self.ticket += 1;
+            self.preview = None;
+            self.brief.clear();
+            self.status = "Cancelled".into();
+        }
+    }
+
     fn reset_history(&mut self) {
+        self.detached = false;
+        self.brief.clear();
+        self.conversation.clear();
         self.log.clear();
         self.cursor = 0;
         self.recording = None;
@@ -453,6 +485,8 @@ pub(in super::super) struct Dock;
 pub(in super::super) struct Label(u8);
 #[derive(Component)]
 pub(in super::super) struct AgentSpinner;
+#[derive(Component)]
+pub(in super::super) struct SaveMap;
 
 // F7 reads the physical keyboard first. Other systems (including the kit menu,
 // lobby and remapped bindings) see no keys until the next input frame.
@@ -531,7 +565,7 @@ fn history_step(keys: &ButtonInput<KeyCode>) -> Option<i8> {
     }
 }
 
-const WAITING: &str = "Waiting for agent  /  F7 cancels";
+const WAITING: &str = "Waiting for agent / F7 walk / Ctrl+Esc cancel";
 
 pub(in super::super) fn setup(mut commands: Commands) {
     commands
@@ -610,6 +644,28 @@ pub(in super::super) fn setup(mut commands: Commands) {
                     ));
                 }
             }
+            ui.spawn((
+                SaveMap,
+                Button,
+                Node {
+                    padding: UiRect::axes(px(12), px(7)),
+                    justify_content: JustifyContent::Center,
+                    ..default()
+                },
+                BackgroundColor(super::scene::color(0xffae53)),
+            ))
+            .with_child((
+                Text::new(if cfg!(target_os = "macos") {
+                    "Save map   Cmd+S"
+                } else {
+                    "Save map   Ctrl+S"
+                }),
+                TextFont {
+                    font_size: 14.,
+                    ..default()
+                },
+                TextColor(super::scene::color(0x10201a)),
+            ));
         });
 }
 fn view(map: &Range, player: &Player, origin: Vec3, dir: Vec3, hit: Option<Hit>) -> Value {
@@ -636,13 +692,17 @@ pub(in super::super) fn update(
     keys: Res<ButtonInput<KeyCode>>,
     mut typing: MessageReader<KeyboardInput>,
     mut dock: Single<&mut Node, With<Dock>>,
+    mut save: Single<
+        (Ref<Interaction>, &mut Node, &mut BackgroundColor),
+        (With<SaveMap>, Without<Dock>, Without<AgentSpinner>),
+    >,
     mut labels: Query<(&Label, &mut Text)>,
     mut spinner: Single<(&mut Node, &mut UiTransform), (With<AgentSpinner>, Without<Dock>)>,
     time: Res<Time<Real>>,
 ) {
     use KeyCode::*;
     let allowed = link.as_deref().is_none_or(Client::editing);
-    if studio.online != link.is_some() || !allowed && editor.designing {
+    if studio.online != link.is_some() || !allowed && (editor.designing || studio.detached) {
         studio.reset_history();
         studio.online = link.is_some();
         editor.session = None;
@@ -691,7 +751,12 @@ pub(in super::super) fn update(
             });
         }
     }
-    if studio.online && studio.pending.is_none() && editor.designing && map.4 != studio.revision {
+    if studio.online
+        && studio.pending.is_none()
+        && (editor.designing || studio.detached)
+        && map.4 != studio.revision
+    {
+        studio.detached = false;
         // A late server update invalidates a timed-out selection, including its draft.
         editor.session = None;
         editor.designing = false;
@@ -726,7 +791,7 @@ pub(in super::super) fn update(
     }
     let recall = !editor.designing
         && keys.just_pressed(F7)
-        && (keys.pressed(ShiftLeft) || keys.pressed(ShiftRight));
+        && (studio.detached || keys.pressed(ShiftLeft) || keys.pressed(ShiftRight));
     let close = editor.designing
         && (keys.just_pressed(Escape) || keys.just_pressed(F6) || keys.just_pressed(F7));
     let pin =
@@ -738,8 +803,11 @@ pub(in super::super) fn update(
             .as_ref()
             .is_some_and(|s| s.level != map.3 || s.file.id != map.5.name)
     {
-        studio.preview = None;
         if editor.designing {
+            let cancel = keys.just_pressed(Escape)
+                && (studio.brief.is_empty()
+                    || keys.any_pressed([ControlLeft, ControlRight, SuperLeft, SuperRight]));
+            studio.hide(cancel);
             editor.open = false;
             editor.designing = false;
         }
@@ -757,10 +825,13 @@ pub(in super::super) fn update(
         if studio.pose.is_object() && editor.session.is_some() && studio.revision == map.4 {
             editor.open = true;
             editor.designing = true;
-            studio.ticket += 1;
-            studio.line.clear();
-            studio.brief.clear();
-            studio.status = "Previous wall   /   Enter preview   /   F7 walk".into();
+            if !studio.detached {
+                studio.ticket += 1;
+                studio.line.clear();
+                studio.brief.clear();
+                studio.status = "Previous pin   /   Enter preview   /   F7 walk".into();
+            }
+            studio.detached = false;
         }
     } else if pin && let Ok(cam) = camera.single() {
         let path = crate::sim::maps::path(map.3);
@@ -783,6 +854,8 @@ pub(in super::super) fn update(
             }
             studio.hit = hit;
             studio.revision = map.4;
+            studio.detached = false;
+            studio.conversation.clear();
             studio.pose = view(&map, &player, origin, dir, hit);
             studio.target = hit.and_then(|h| {
                 let i = h.surface;
@@ -812,7 +885,11 @@ pub(in super::super) fn update(
     } else {
         Display::None
     };
-    if !editor.designing {
+    let visible = editor.designing;
+    if !visible
+        && (!studio.detached || !allowed || editor.session.is_none() || studio.revision != map.4)
+    {
+        studio.detached = false;
         #[cfg(target_os = "macos")]
         {
             studio.right_cmd_tap = false;
@@ -836,10 +913,11 @@ pub(in super::super) fn update(
     let reviewing = false;
     #[cfg(target_os = "macos")]
     {
-        if studio
-            .dialog
-            .as_ref()
-            .is_some_and(|(_, job)| job.is_finished())
+        if visible
+            && studio
+                .dialog
+                .as_ref()
+                .is_some_and(|(_, job)| job.is_finished())
             && let Some((ticket, job)) = studio.dialog.take()
             && ticket == studio.ticket
         {
@@ -854,8 +932,9 @@ pub(in super::super) fn update(
                 studio.status = "No transcript. Type or paste with Cmd+V.".into();
             }
         }
-        let tap = right_cmd_tapped(&keys, &mut studio.right_cmd_tap);
-        if (tap || keys.just_pressed(AltRight) || (shortcut && keys.just_pressed(KeyD)))
+        let tap = visible && right_cmd_tapped(&keys, &mut studio.right_cmd_tap);
+        if visible
+            && (tap || keys.just_pressed(AltRight) || (shortcut && keys.just_pressed(KeyD)))
             && studio.dialog.is_none()
         {
             studio.ticket += 1;
@@ -865,7 +944,23 @@ pub(in super::super) fn update(
         }
         reviewing |= studio.dialog.is_some();
     }
-    if pin || reviewing || studio.pending.is_some() {
+    save.1.display = if studio.online {
+        Display::None
+    } else {
+        Display::Flex
+    };
+    let can_save =
+        !studio.online && studio.preview.is_none() && studio.brief.is_empty() && !reviewing;
+    save.2.0 = super::scene::color(if !can_save {
+        0x71847c
+    } else if *save.0 == Interaction::Hovered {
+        0xffcf88
+    } else {
+        0xffae53
+    });
+    let save_pressed = (shortcut && keys.just_pressed(KeyS))
+        || (save.0.is_changed() && *save.0 == Interaction::Pressed);
+    if !visible || pin || reviewing || studio.pending.is_some() {
         typing.clear()
     } else {
         for event in typing.read().filter(|e| {
@@ -877,11 +972,18 @@ pub(in super::super) fn update(
                 append_text(&mut studio.line, t);
             }
         }
-        if shortcut && keys.just_pressed(KeyP) && !studio.profiles.is_empty() {
+        if save_pressed && can_save {
+            studio.status = match s.save_to(&s.path) {
+                Ok(_) => format!("Saved {}", s.path.display()),
+                Err(err) => format!("Save failed: {err}"),
+            };
+        } else if shortcut && keys.just_pressed(KeyP) && !studio.profiles.is_empty() {
             studio.profile = (studio.profile + 1) % studio.profiles.len();
             studio.ticket += 1;
             studio.brief.clear();
-            studio.status = "Profile changed. Sends brief, pose and nearby geometry.".into();
+            studio.conversation.clear();
+            studio.preview = None;
+            studio.status = "Agent switched. Sends brief, pose and vicinity.".into();
         } else if shortcut && keys.just_pressed(KeyV) {
             if let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
                 append_text(&mut studio.line, &text);
@@ -942,6 +1044,7 @@ pub(in super::super) fn update(
         }
     }
     if let Some(r) = request {
+        let prior = studio.brief.clone();
         let change = match r.op.as_str() {
             "pin" | "inspect" | "nearby" => Ok(()),
             "edit" | "stage" | "confirm" | "clarify" if r.selection != Some(studio.ticket) => {
@@ -1041,6 +1144,10 @@ pub(in super::super) fn update(
                 json!({"error":e})
             }
             Ok(()) => {
+                if studio.brief.is_empty() && matches!(r.op.as_str(), "clarify" | "stage" | "edit")
+                {
+                    studio.remember(prior);
+                }
                 let preview = studio.preview.as_ref().map(|(patch, plan)| {
                     if let Some(plan) = plan {
                         let indices = if plan.indices.is_empty() {
@@ -1056,7 +1163,7 @@ pub(in super::super) fn update(
                     }
                 });
                 let mut result = json!({
-                   "selection":studio.ticket, "timeline":{"steps":studio.log,"cursor":studio.cursor},
+                   "selection":studio.ticket, "conversation":studio.conversation, "timeline":{"steps":studio.log,"cursor":studio.cursor},
                    "preview":preview, "pose":studio.pose, "profile":studio.profile,
                    "index":studio.target, "solid":studio.target.and_then(|i|s.file.solids.get(i)), "brief":studio.brief
                 });
@@ -1073,6 +1180,9 @@ pub(in super::super) fn update(
         {
             studio.status = e.to_string();
         }
+    }
+    if !visible {
+        return;
     }
     if let Some((_, Some(plan))) = &studio.preview {
         for piece in &plan.parts {
@@ -1162,7 +1272,7 @@ pub(in super::super) fn update(
             3 => studio.status.clone(),
             5 => history_text(&studio.log, studio.cursor),
             _ if !studio.profiles.is_empty() => {
-                "Ctrl/Cmd+P profile  /  Sends pose + vicinity".into()
+                "Ctrl/Cmd+P agent   /   F7 walk   /   F6 tools".into()
             }
             _ if studio.online => "F7 walk  /  Shift+F7 recall  /  /edit off to end".into(),
             _ => "F7 walk   /   Shift+F7 recall   /   F6 tools".into(),
@@ -1178,6 +1288,42 @@ mod tests {
     use super::*;
     use crate::sim::Level;
 
+    #[test]
+    fn walking_keeps_the_ticket_through_staging_and_cancel_invalidates_it() {
+        let mut s = Studio {
+            brief: "Add a shelter".into(),
+            ..default()
+        };
+        let ticket = s.ticket;
+        s.hide(false);
+        assert!(s.detached);
+        assert_eq!(s.ticket, ticket);
+        assert_eq!(s.brief, "Add a shelter");
+        s.preview = Some((Patch::default(), None));
+        s.brief.clear();
+        s.hide(false);
+        assert!(s.detached && s.preview.is_some());
+        s.hide(true);
+        assert!(!s.detached && s.preview.is_none() && s.ticket != ticket);
+    }
+    #[test]
+    fn followup_includes_the_request_and_question_until_reset() {
+        let mut s = Studio {
+            status: "How many posts?".into(),
+            ..default()
+        };
+        s.remember("Add a structure here".into());
+        assert_eq!(
+            s.conversation[0],
+            json!({"user":"Add a structure here","assistant":"How many posts?"})
+        );
+        for i in 0..7 {
+            s.remember(i.to_string());
+        }
+        assert_eq!(s.conversation.len(), 6);
+        s.reset_history();
+        assert!(s.conversation.is_empty());
+    }
     #[test]
     fn history_shows_the_applied_stack_newest_first_and_keeps_the_start() {
         assert!(history_text(&[], 0).contains("> 00  Starting point"));
@@ -1329,9 +1475,13 @@ mod tests {
             )
             .unwrap();
             assert!(&s.file.decorations == expected);
+            assert!(matches!(
+                map.5.live_edit,
+                Some((_, crate::sim::maps::VisualChange::Details))
+            ));
         }
         for change in [
-            json!({"decorations":[{"index":i,"shape":"rounded_cylinder","color":12345}]}),
+            json!({"decorations":[{"index":i,"shape":"rounded_cylinder","flat_face":"negative_x","color":12345}]}),
             json!({"step":-1}),
             json!({"step":1}),
         ] {
@@ -1348,7 +1498,10 @@ mod tests {
             .unwrap();
             let mut expected = before.clone();
             if !undo {
-                expected[i].shape = Shape::RoundedCylinder;
+                expected[i].shape = Shape::Half {
+                    source: crate::sim::maps::Primitive::RoundedCylinder,
+                    face: crate::sim::maps::FaceAxis::NegativeX,
+                };
                 expected[i].material.color = 12345;
             }
             assert_eq!(s.file.decorations.len(), expected.len());

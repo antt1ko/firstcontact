@@ -18,6 +18,7 @@ struct Bounds {
     hi: Vec3,
 }
 
+#[derive(Clone)]
 struct Wall {
     axis: usize,
     plane: f32,
@@ -133,7 +134,7 @@ pub(super) struct Group {
     diameter: f32,
 }
 
-#[derive(Component, Default)]
+#[derive(Component, Default, Clone)]
 pub(super) struct Cells {
     walls: Vec<Wall>,
     groups: Vec<Bounds>,
@@ -162,6 +163,13 @@ impl Cells {
             }
         }
         Self { walls, ..default() }
+    }
+
+    pub fn refresh_walls(&mut self, solids: &[crate::sim::Solid]) {
+        let mut next = Self::new(solids);
+        next.groups = std::mem::take(&mut self.groups);
+        next.indices = std::mem::take(&mut self.indices);
+        *self = next;
     }
 
     pub fn add(&mut self, entity: &mut EntityCommands, center: Vec3, radius: f32) {

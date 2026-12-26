@@ -21,7 +21,10 @@ impl<'a> Batches<'a> {
     pub fn collect(&mut self, prop: &'a Decoration) -> bool {
         let m = &prop.material;
         if m.texture.is_some()
-            || matches!(prop.shape, Shape::Culm | Shape::RoundedCylinder)
+            || matches!(
+                prop.shape,
+                Shape::Culm | Shape::RoundedCylinder | Shape::Half { .. }
+            )
             || m.emissive.is_some()
             || m.opacity.unwrap_or(1.) != 1.
             || m.metallic != 0.
@@ -124,7 +127,7 @@ impl<'a> Batches<'a> {
                             Shape::Box => tiled.as_ref().unwrap_or(&cube),
                             Shape::Cylinder => &cylinders[level],
                             Shape::Sphere => &spheres[level],
-                            Shape::Culm | Shape::RoundedCylinder => {
+                            Shape::Culm | Shape::RoundedCylinder | Shape::Half { .. } => {
                                 unreachable!("drawn separately")
                             }
                         };

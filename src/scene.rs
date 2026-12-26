@@ -1393,6 +1393,10 @@ pub fn scenery(
     mut commands: Commands,
     camera: Query<Entity, With<Camera3d>>,
     current: Query<(Entity, &Scenery)>,
+    mut details: Query<(Entity, &mut DetailLayer, &ChildOf)>,
+    solids: Query<Entity, With<SolidLayer>>,
+    growth: Query<(Entity, &Growth)>,
+    mut visibility: Query<&mut super::wall_visibility::Cells>,
     map: Res<Range>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -1402,6 +1406,74 @@ pub fn scenery(
 ) {
     for (entity, level) in &current {
         if level.0 == map.3 && level.1 == map.4 {
+            return;
+        }
+        use crate::sim::maps::VisualChange;
+        if level.0 == map.3
+            && let Some((from, change)) = &map.5.live_edit
+            && *from == level.1
+            && let Ok((layer, mut base, parent)) = details.single_mut()
+            && let Ok(geometry) = solids.single()
+            && parent.parent() == entity
+        {
+            match change {
+                VisualChange::Details => {
+                    commands
+                        .entity(layer)
+                        .despawn_children()
+                        .with_children(|children| {
+                            spawn_details(
+                                children,
+                                &mut meshes,
+                                &mut materials,
+                                &assets,
+                                &map,
+                                base.0.clone(),
+                            );
+                        });
+                }
+                VisualChange::Growth(ids) => {
+                    for (id, index) in &growth {
+                        if ids.binary_search(&index.0).is_ok() {
+                            commands.entity(id).despawn();
+                        }
+                    }
+                    commands.entity(entity).with_children(|children| {
+                        spawn_growth(
+                            children,
+                            &map,
+                            &mut meshes,
+                            &mut materials,
+                            &mut images,
+                            &assets,
+                            Some(ids),
+                        );
+                    });
+                }
+                VisualChange::Solids => {
+                    commands
+                        .entity(geometry)
+                        .despawn_children()
+                        .with_children(|children| {
+                            spawn_solids(
+                                children,
+                                &map,
+                                &mut meshes,
+                                &mut materials,
+                                &mut images,
+                                &assets,
+                            );
+                        });
+                    if let Some(seed) = &mut base.0 {
+                        seed.refresh_walls(&map.0);
+                    }
+                    for mut cells in &mut visibility {
+                        cells.refresh_walls(&map.0);
+                        cells.index_rooms();
+                    }
+                }
+            }
+            commands.entity(entity).insert(Scenery(map.3, map.4));
             return;
         }
         commands.entity(entity).despawn();
@@ -1491,6 +1563,257 @@ fn spawn_map(
     ));
     spawn_doors(commands, map, meshes, materials, assets);
     spawn_panes(commands, map, meshes, materials);
+    spawn_growth(commands, map, meshes, materials, images, assets, None);
+    commands
+        .spawn((SolidLayer, Transform::default(), Visibility::default()))
+        .with_children(|children| {
+            spawn_solids(children, map, meshes, materials, images, assets);
+        });
+    spawn_map_visuals(commands, meshes, materials, assets, map);
+}
+
+#[derive(Component)]
+pub(super) struct SolidLayer;
+#[derive(Component)]
+pub(super) struct Growth(usize);
+
+fn spawn_growth(
+    commands: &mut ChildSpawnerCommands,
+    map: &Range,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    assets: &AssetServer,
+    changed: Option<&[usize]>,
+) {
+    let camo_net_assets = map.1.iter().any(|(n, _)| *n == "camo_net").then(|| {
+        let net_mesh = meshes.add(build_camo_net_mesh());
+        let net_mat = materials.add(StandardMaterial {
+            base_color: color(0x4b5836),
+            perceptual_roughness: 0.92,
+            alpha_mode: AlphaMode::Blend,
+            cull_mode: None,
+            double_sided: false,
+            ..default()
+        });
+        let pole_mesh = meshes.add(Cylinder::new(0.035, 2.3));
+        let pole_mat = materials.add(StandardMaterial {
+            base_color: color(0x3f4338),
+            perceptual_roughness: 0.78,
+            metallic: 0.25,
+            ..default()
+        });
+        (net_mesh, net_mat, pole_mesh, pole_mat)
+    });
+    let birch_assets = map
+        .1
+        .iter()
+        .any(|(n, _)| matches!(*n, "birch" | "birch_leaves"))
+        .then(|| {
+            use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+            let bark_img = Image::new(
+                Extent3d {
+                    width: 128,
+                    height: 128,
+                    depth_or_array_layers: 1,
+                },
+                TextureDimension::D2,
+                build_birch_bark_pixels(128),
+                TextureFormat::Rgba8UnormSrgb,
+                default(),
+            );
+            let leaf_img = Image::new(
+                Extent3d {
+                    width: 128,
+                    height: 128,
+                    depth_or_array_layers: 1,
+                },
+                TextureDimension::D2,
+                build_birch_leaf_pixels(128),
+                TextureFormat::Rgba8UnormSrgb,
+                default(),
+            );
+            let (trunk_mesh, canopy_mesh) = build_birch_meshes();
+            let trunk_mat = materials.add(StandardMaterial {
+                base_color: Color::WHITE,
+                base_color_texture: Some(images.add(bark_img)),
+                perceptual_roughness: 0.90,
+                ..default()
+            });
+            let canopy_mat = materials.add(StandardMaterial {
+                base_color: Color::WHITE,
+                base_color_texture: Some(images.add(leaf_img)),
+                alpha_mode: AlphaMode::Mask(0.28),
+                perceptual_roughness: 0.88,
+                cull_mode: None,
+                double_sided: false,
+                ..default()
+            });
+            (
+                meshes.add(trunk_mesh),
+                trunk_mat,
+                meshes.add(canopy_mesh),
+                canopy_mat,
+            )
+        });
+    let shrub = assets.load(GltfAssetLabel::Scene(0).from_asset(crate::map_art::path("shrub.glb")));
+    let hedge =
+        assets.load(GltfAssetLabel::Scene(0).from_asset(crate::map_art::path("shrub_03.glb")));
+    let ground_cover =
+        assets.load(GltfAssetLabel::Scene(0).from_asset(crate::map_art::path("shrub_04.glb")));
+    let fern =
+        assets.load(GltfAssetLabel::Scene(0).from_asset(crate::map_art::path("fern_02.glb")));
+    let distant = assets.load(GltfAssetLabel::Scene(1).from_asset(crate::map_art::path("fir.glb")));
+    let fir = assets.load(GltfAssetLabel::Scene(0).from_asset(crate::map_art::path("fir.glb")));
+    let grass = assets.load(GltfAssetLabel::Scene(0).from_asset(crate::map_art::path("grass.glb")));
+    let rock = assets.load(GltfAssetLabel::Scene(0).from_asset(crate::map_art::path("rock.glb")));
+    for (i, (name, pose)) in map.1.iter().enumerate() {
+        if matches!(*name, "car" | "bus" | "tank")
+            || changed.is_some_and(|ids| ids.binary_search(&i).is_err())
+        {
+            continue;
+        }
+        // A second, differently oriented whorl shares the original mesh and
+        // foliage materials. Never instance another trunk or its collider.
+        if *name == "fir_boughs" {
+            let path = crate::map_art::path("fir.glb");
+            for (primitive, index) in [(0, 0), (2, 2), (4, 2)] {
+                commands.spawn((
+                    Mesh3d(assets.load(
+                        GltfAssetLabel::Primitive { mesh: 0, primitive }.from_asset(path.clone()),
+                    )),
+                    MeshMaterial3d::<StandardMaterial>(
+                        assets.load(
+                            GltfAssetLabel::Material {
+                                index,
+                                is_scale_inverted: false,
+                            }
+                            .from_asset(path.clone()),
+                        ),
+                    ),
+                    *pose,
+                    Growth(i),
+                ));
+            }
+            continue;
+        }
+        if *name == "birch_leaves" {
+            if let Some((_, _, mesh, material)) = &birch_assets {
+                commands.spawn((
+                    Mesh3d(mesh.clone()),
+                    MeshMaterial3d(material.clone()),
+                    *pose,
+                    Growth(i),
+                ));
+            }
+            continue;
+        }
+        if *name == "birch" {
+            if let Some((trunk_mesh, trunk_mat, canopy_mesh, canopy_mat)) = &birch_assets {
+                let mut tree = commands.spawn((
+                    *pose,
+                    Visibility::default(),
+                    super::foliage::WindSway::new(*pose, 0.011),
+                ));
+                tree.with_children(|b| {
+                    b.spawn((
+                        Mesh3d(trunk_mesh.clone()),
+                        MeshMaterial3d(trunk_mat.clone()),
+                        Transform::default(),
+                    ));
+                    b.spawn((
+                        Mesh3d(canopy_mesh.clone()),
+                        MeshMaterial3d(canopy_mat.clone()),
+                        Transform::default(),
+                    ));
+                });
+            }
+            continue;
+        }
+        if *name == "camo_net" {
+            if let Some((net_mesh, net_mat, pole_mesh, pole_mat)) = &camo_net_assets {
+                commands
+                    .spawn((*pose, Visibility::default(), Concealment::Plants))
+                    .with_children(|net| {
+                        net.spawn((
+                            Mesh3d(net_mesh.clone()),
+                            MeshMaterial3d(net_mat.clone()),
+                            Transform::from_xyz(0., 2.25, 0.),
+                        ));
+                        for (px, pz) in [(-2.1, -2.1), (2.1, -2.1), (-2.1, 2.1), (2.1, 2.1)] {
+                            net.spawn((
+                                Mesh3d(pole_mesh.clone()),
+                                MeshMaterial3d(pole_mat.clone()),
+                                Transform::from_xyz(px, 1.15, pz),
+                            ));
+                        }
+                    });
+            }
+            continue;
+        }
+        let (asset, scale_mul) = match *name {
+            "fir" if pose.translation.z < -108. => (&distant, Vec3::ONE),
+            "fir" => (&fir, Vec3::ONE),
+            "pine" => (&fir, vec3(1.15, 1.25, 1.15)),
+            "shrub" => (&shrub, Vec3::ONE),
+            "bush" => (&hedge, vec3(1.95, 2.05, 1.95)),
+            "hedge" => (&hedge, vec3(1.55, 1.15, 0.95)),
+            "fern" => (&fern, Vec3::ONE),
+            "ground_cover" => (&ground_cover, vec3(1.35, 0.45, 1.35)),
+            "tall_grass" => (&grass, vec3(1.1, 1.65, 1.1)),
+            "rock" => (&rock, Vec3::ONE),
+            "grass" => (&grass, Vec3::ONE),
+            _ => unreachable!(),
+        };
+        let mut adjusted = *pose;
+        adjusted.scale *= scale_mul;
+        let mut plant = if matches!(*name, "fir" | "pine") && asset == &fir {
+            spawn_tree_lods(commands, adjusted, &fir, &distant)
+        } else {
+            commands.spawn((SceneRoot(asset.clone()), adjusted))
+        };
+        plant.insert(Growth(i));
+        if matches!(*name, "grass" | "tall_grass" | "fern" | "ground_cover")
+            || (*name == "fir" && pose.translation.z < -108.)
+        {
+            plant.insert(CastsNoShadow);
+        }
+        let motion = match *name {
+            "fir" if map.3 == Level::Embassy => Some(0.011),
+            "fir" => Some(0.006),
+            "pine" => Some(0.007),
+            "shrub" => Some(0.010),
+            "bush" => Some(0.009),
+            "hedge" => Some(0.006),
+            "ground_cover" => Some(0.018),
+            "fern" => Some(0.032),
+            "grass" => Some(0.045),
+            "tall_grass" => Some(0.055),
+            _ => None,
+        };
+        if let Some(strength) = motion {
+            plant.insert(super::foliage::WindSway::new(adjusted, strength));
+        }
+        if map.3 == Level::Range
+            && pose.translation.x < 0.
+            && matches!(
+                *name,
+                "grass" | "tall_grass" | "shrub" | "bush" | "hedge" | "fern" | "ground_cover"
+            )
+        {
+            plant.insert(Concealment::Plants);
+        }
+    }
+}
+
+fn spawn_solids(
+    commands: &mut ChildSpawnerCommands,
+    map: &Range,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    assets: &AssetServer,
+) {
     let cube = meshes.add(Cuboid::default());
     let disc = meshes.add(Cylinder::new(0.5, 1.));
     let mut palette = std::collections::HashMap::new();
@@ -1607,76 +1930,6 @@ fn spawn_map(
                 });
         }
     }
-    let camo_net_assets = map.1.iter().any(|(n, _)| *n == "camo_net").then(|| {
-        let net_mesh = meshes.add(build_camo_net_mesh());
-        let net_mat = materials.add(StandardMaterial {
-            base_color: color(0x4b5836),
-            perceptual_roughness: 0.92,
-            alpha_mode: AlphaMode::Blend,
-            cull_mode: None,
-            double_sided: false,
-            ..default()
-        });
-        let pole_mesh = meshes.add(Cylinder::new(0.035, 2.3));
-        let pole_mat = materials.add(StandardMaterial {
-            base_color: color(0x3f4338),
-            perceptual_roughness: 0.78,
-            metallic: 0.25,
-            ..default()
-        });
-        (net_mesh, net_mat, pole_mesh, pole_mat)
-    });
-    let birch_assets = map
-        .1
-        .iter()
-        .any(|(n, _)| matches!(*n, "birch" | "birch_leaves"))
-        .then(|| {
-            use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-            let bark_img = Image::new(
-                Extent3d {
-                    width: 128,
-                    height: 128,
-                    depth_or_array_layers: 1,
-                },
-                TextureDimension::D2,
-                build_birch_bark_pixels(128),
-                TextureFormat::Rgba8UnormSrgb,
-                default(),
-            );
-            let leaf_img = Image::new(
-                Extent3d {
-                    width: 128,
-                    height: 128,
-                    depth_or_array_layers: 1,
-                },
-                TextureDimension::D2,
-                build_birch_leaf_pixels(128),
-                TextureFormat::Rgba8UnormSrgb,
-                default(),
-            );
-            let (trunk_mesh, canopy_mesh) = build_birch_meshes();
-            let trunk_mat = materials.add(StandardMaterial {
-                base_color: Color::WHITE,
-                base_color_texture: Some(images.add(bark_img)),
-                perceptual_roughness: 0.90,
-                ..default()
-            });
-            let canopy_mat = materials.add(StandardMaterial {
-                base_color: Color::WHITE,
-                base_color_texture: Some(images.add(leaf_img)),
-                alpha_mode: AlphaMode::Mask(0.28),
-                perceptual_roughness: 0.88,
-                cull_mode: None,
-                double_sided: false,
-                ..default()
-            });
-            (
-                meshes.add(trunk_mesh),
-                trunk_mat,
-                meshes.add(canopy_mesh),
-                canopy_mat,
-            )
-        });
     let wheel_mesh = map
         .1
         .iter()
@@ -1745,17 +1998,6 @@ fn spawn_map(
         (Mesh3d(mesh.clone()), MeshMaterial3d(mat.clone()), pose)
     };
     let at = |p, size| Transform::from_translation(p).with_scale(size);
-    let shrub = assets.load(GltfAssetLabel::Scene(0).from_asset(crate::map_art::path("shrub.glb")));
-    let hedge =
-        assets.load(GltfAssetLabel::Scene(0).from_asset(crate::map_art::path("shrub_03.glb")));
-    let ground_cover =
-        assets.load(GltfAssetLabel::Scene(0).from_asset(crate::map_art::path("shrub_04.glb")));
-    let fern =
-        assets.load(GltfAssetLabel::Scene(0).from_asset(crate::map_art::path("fern_02.glb")));
-    let distant = assets.load(GltfAssetLabel::Scene(1).from_asset(crate::map_art::path("fir.glb")));
-    let fir = assets.load(GltfAssetLabel::Scene(0).from_asset(crate::map_art::path("fir.glb")));
-    let grass = assets.load(GltfAssetLabel::Scene(0).from_asset(crate::map_art::path("grass.glb")));
-    let rock = assets.load(GltfAssetLabel::Scene(0).from_asset(crate::map_art::path("rock.glb")));
     for (name, pose) in &map.1 {
         if matches!(*name, "car" | "bus" | "tank") {
             let boxes = crate::sim::maps::vehicle_cover_boxes(name);
@@ -1805,133 +2047,6 @@ fn spawn_map(
             }
             continue;
         }
-        // A second, differently oriented whorl shares the original mesh and
-        // foliage materials. Never instance another trunk or its collider.
-        if *name == "fir_boughs" {
-            let path = crate::map_art::path("fir.glb");
-            for (primitive, index) in [(0, 0), (2, 2), (4, 2)] {
-                commands.spawn((
-                    Mesh3d(assets.load(
-                        GltfAssetLabel::Primitive { mesh: 0, primitive }.from_asset(path.clone()),
-                    )),
-                    MeshMaterial3d::<StandardMaterial>(
-                        assets.load(
-                            GltfAssetLabel::Material {
-                                index,
-                                is_scale_inverted: false,
-                            }
-                            .from_asset(path.clone()),
-                        ),
-                    ),
-                    *pose,
-                ));
-            }
-            continue;
-        }
-        if *name == "birch_leaves" {
-            if let Some((_, _, mesh, material)) = &birch_assets {
-                commands.spawn((
-                    Mesh3d(mesh.clone()),
-                    MeshMaterial3d(material.clone()),
-                    *pose,
-                ));
-            }
-            continue;
-        }
-        if *name == "birch" {
-            if let Some((trunk_mesh, trunk_mat, canopy_mesh, canopy_mat)) = &birch_assets {
-                let mut tree = commands.spawn((
-                    *pose,
-                    Visibility::default(),
-                    super::foliage::WindSway::new(*pose, 0.011),
-                ));
-                tree.with_children(|b| {
-                    b.spawn((
-                        Mesh3d(trunk_mesh.clone()),
-                        MeshMaterial3d(trunk_mat.clone()),
-                        Transform::default(),
-                    ));
-                    b.spawn((
-                        Mesh3d(canopy_mesh.clone()),
-                        MeshMaterial3d(canopy_mat.clone()),
-                        Transform::default(),
-                    ));
-                });
-            }
-            continue;
-        }
-        if *name == "camo_net" {
-            if let Some((net_mesh, net_mat, pole_mesh, pole_mat)) = &camo_net_assets {
-                commands
-                    .spawn((*pose, Visibility::default(), Concealment::Plants))
-                    .with_children(|net| {
-                        net.spawn((
-                            Mesh3d(net_mesh.clone()),
-                            MeshMaterial3d(net_mat.clone()),
-                            Transform::from_xyz(0., 2.25, 0.),
-                        ));
-                        for (px, pz) in [(-2.1, -2.1), (2.1, -2.1), (-2.1, 2.1), (2.1, 2.1)] {
-                            net.spawn((
-                                Mesh3d(pole_mesh.clone()),
-                                MeshMaterial3d(pole_mat.clone()),
-                                Transform::from_xyz(px, 1.15, pz),
-                            ));
-                        }
-                    });
-            }
-            continue;
-        }
-        let (asset, scale_mul) = match *name {
-            "fir" if pose.translation.z < -108. => (&distant, Vec3::ONE),
-            "fir" => (&fir, Vec3::ONE),
-            "pine" => (&fir, vec3(1.15, 1.25, 1.15)),
-            "shrub" => (&shrub, Vec3::ONE),
-            "bush" => (&hedge, vec3(1.95, 2.05, 1.95)),
-            "hedge" => (&hedge, vec3(1.55, 1.15, 0.95)),
-            "fern" => (&fern, Vec3::ONE),
-            "ground_cover" => (&ground_cover, vec3(1.35, 0.45, 1.35)),
-            "tall_grass" => (&grass, vec3(1.1, 1.65, 1.1)),
-            "rock" => (&rock, Vec3::ONE),
-            "grass" => (&grass, Vec3::ONE),
-            _ => unreachable!(),
-        };
-        let mut adjusted = *pose;
-        adjusted.scale *= scale_mul;
-        let mut plant = if matches!(*name, "fir" | "pine") && asset == &fir {
-            spawn_tree_lods(commands, adjusted, &fir, &distant)
-        } else {
-            commands.spawn((SceneRoot(asset.clone()), adjusted))
-        };
-        if matches!(*name, "grass" | "tall_grass" | "fern" | "ground_cover")
-            || (*name == "fir" && pose.translation.z < -108.)
-        {
-            plant.insert(CastsNoShadow);
-        }
-        let motion = match *name {
-            "fir" if map.3 == Level::Embassy => Some(0.011),
-            "fir" => Some(0.006),
-            "pine" => Some(0.007),
-            "shrub" => Some(0.010),
-            "bush" => Some(0.009),
-            "hedge" => Some(0.006),
-            "ground_cover" => Some(0.018),
-            "fern" => Some(0.032),
-            "grass" => Some(0.045),
-            "tall_grass" => Some(0.055),
-            _ => None,
-        };
-        if let Some(strength) = motion {
-            plant.insert(super::foliage::WindSway::new(adjusted, strength));
-        }
-        if map.3 == Level::Range
-            && pose.translation.x < 0.
-            && matches!(
-                *name,
-                "grass" | "tall_grass" | "shrub" | "bush" | "hedge" | "fern" | "ground_cover"
-            )
-        {
-            plant.insert(Concealment::Plants);
-        }
     }
     if map.3 != Level::Range && map.3 != Level::Embassy {
         // Merge static fallback-textured solids by semantic surface type into one
@@ -1970,7 +2085,7 @@ fn spawn_map(
             });
             commands.spawn((Mesh3d(mesh), MeshMaterial3d(mat), Transform::default()));
         }
-        spawn_map_visuals(commands, meshes, materials, assets, map);
+
         return;
     }
     // Bound generated geometry even for densely overlapping downloaded walls.
@@ -2030,7 +2145,6 @@ fn spawn_map(
         }
     }
     if map.3 != Level::Range {
-        spawn_map_visuals(commands, meshes, materials, assets, map);
         return;
     }
     let mut labels = Vec::new();
@@ -2105,7 +2219,6 @@ fn spawn_map(
             sign.insert((Concealment::Markers, Visibility::Hidden));
         }
     }
-    spawn_map_visuals(commands, meshes, materials, assets, map);
 }
 
 // Crop the three stacked gallery prints inside their borders to avoid bleed.
@@ -2552,29 +2665,9 @@ fn spawn_map_visuals(
     map: &Range,
 ) {
     let visuals = &map.5;
-    // Limit dense meshes even when a downloaded map declares extra sheets.
-    let mut water_sheets = 0;
-    let mut roofs = std::collections::HashMap::new();
-    let mut frond = None;
-    let mut ridge = None;
-    let mut bamboo = None;
-    let mut culms = super::bamboo::Culms::default();
-    let mut bloom = None;
-    let mut trail = None;
-    let mut planters = [None, None];
-    let mut cells = (map.3 == Level::Embassy).then(|| super::wall_visibility::Cells::new(&map.0));
-    use crate::sim::maps::{Model, Shape};
-
+    use crate::sim::maps::{Model, Texture};
     let cube = meshes.add(Cuboid::default());
-    let cylinder = meshes.add(Cylinder::new(0.5, 1.0));
-    let sphere = meshes.add(Sphere::new(0.5).mesh().uv(14, 10));
-    let mut rounded = None;
-    let far_cylinder = meshes.add(Cylinder::new(0.5, 1.).mesh().resolution(10));
-    let far_sphere = meshes.add(Sphere::new(0.5).mesh().uv(8, 6));
-    let mut tiled = std::collections::HashMap::new();
-    // Textured cylinders (bamboo culms, #767) repeat their texture along the
-    // length, at both levels of detail, so distant stalks keep their nodes.
-    let mut tiled_cylinders = std::collections::HashMap::new();
+    let mut cells = (map.3 == Level::Embassy).then(|| super::wall_visibility::Cells::new(&map.0));
     if let Some(scene_path) = &visuals.visual_scene {
         commands.spawn((
             SceneRoot(
@@ -2703,6 +2796,152 @@ fn spawn_map_visuals(
             commands.spawn((Mesh3d(cube.clone()), MeshMaterial3d(mat.clone()), pose));
         }
     }
+    let mut privet = None;
+    for model in &visuals.models {
+        let asset = model.name.file();
+        let scene = usize::from(model.name == Model::DistantFir);
+        let wind = match model.name {
+            Model::Shrub02 | Model::Shrub03 | Model::Shrub04 | Model::Shrub => Some(0.010),
+            Model::Fern02 | Model::Grass => Some(0.045),
+            Model::DistantFir => Some(0.006),
+            _ => None,
+        };
+        let pose = Transform::from_translation(Vec3::from_array(model.pos))
+            .with_rotation(Quat::from_array(model.rot))
+            .with_scale(Vec3::from_array(model.scale));
+        let mut entity = commands.spawn(pose);
+        // Large assemblies span several cells. Let Bevy cull their
+        // individual meshes rather than hiding them by their pivot.
+        if matches!(
+            model.name,
+            Model::Privet | Model::GarageCar | Model::BistroTable | Model::Bookcase
+        ) && let Some(cells) = &mut cells
+        {
+            cells.add(
+                &mut entity,
+                pose.translation,
+                2.5 * pose.scale.abs().max_element(),
+            );
+        }
+        if model.name == Model::Privet {
+            // The bundled privet is a single vertex-coloured primitive. Share
+            // both meshes and the original material across all hedge plants.
+            let (near, far, material) = privet.get_or_insert_with(|| {
+                let mesh = |path| {
+                    assets.load::<Mesh>(
+                        GltfAssetLabel::Primitive {
+                            mesh: 0,
+                            primitive: 0,
+                        }
+                        .from_asset(path),
+                    )
+                };
+                (
+                    mesh(asset),
+                    mesh("privet-far.glb"),
+                    assets.add(super::foliage::hedge_material()),
+                )
+            });
+            entity.insert((
+                Mesh3d(near.clone()),
+                MeshMaterial3d(material.clone()),
+                MeshDetail {
+                    near: near.clone(),
+                    far: far.clone(),
+                    // Switch when a 1.65 m plant spans about 60 px at 1440p.
+                    switch_distance: pose.scale.abs().max_element() * 35.,
+                },
+            ));
+        } else {
+            if let Some(strength) = wind {
+                entity.insert(super::foliage::WindSway::new(pose, strength));
+            }
+            entity.insert(SceneRoot(assets.load(
+                GltfAssetLabel::Scene(scene).from_asset(crate::map_art::path(asset)),
+            )));
+        }
+        if matches!(
+            model.name,
+            Model::DistantFir | Model::Fern02 | Model::Grass | Model::Shrub04
+        ) {
+            entity.insert(CastsNoShadow);
+        }
+        if model.concealment {
+            entity.insert(Concealment::Plants);
+        }
+    }
+    // Model group indices remain stable when only the decoration batches change.
+    commands
+        .spawn((
+            DetailLayer(cells.clone()),
+            Transform::default(),
+            Visibility::default(),
+        ))
+        .with_children(|layer| {
+            spawn_details(layer, meshes, materials, assets, map, cells);
+        });
+    super::rustle::spawn_petals(commands, &cube, materials, &visuals.petals);
+    for flag in &visuals.flags {
+        super::flag::spawn(commands, meshes, materials, assets, flag);
+    }
+    for fountain in &visuals.fountains {
+        super::fountain::spawn(commands, meshes, materials, fountain);
+    }
+    for mural in &visuals.murals {
+        super::mural::spawn(commands, meshes, materials, assets, mural);
+    }
+    for sign in &visuals.signs {
+        super::sign::spawn(commands, meshes, materials, assets, sign);
+    }
+    for light in &visuals.lights {
+        let [r, g, b] = light.color;
+        commands.spawn((
+            PointLight {
+                color: Color::srgb(r, g, b),
+                intensity: light.intensity,
+                range: light.range,
+                radius: light.radius,
+                ..default()
+            },
+            Transform::from_translation(Vec3::from_array(light.pos)),
+        ));
+    }
+}
+
+#[derive(Component)]
+pub(super) struct DetailLayer(Option<super::wall_visibility::Cells>);
+
+fn spawn_details(
+    commands: &mut ChildSpawnerCommands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    assets: &AssetServer,
+    map: &Range,
+    mut cells: Option<super::wall_visibility::Cells>,
+) {
+    let visuals = &map.5;
+    // Limit dense meshes even when a downloaded map declares extra sheets.
+    let mut water_sheets = 0;
+    let mut roofs = std::collections::HashMap::new();
+    let mut frond = None;
+    let mut ridge = None;
+    let mut bamboo = None;
+    let mut culms = super::bamboo::Culms::default();
+    let mut bloom = None;
+    let mut trail = None;
+    let mut planters = [None, None];
+    use crate::sim::maps::Shape;
+
+    let cube = meshes.add(Cuboid::default());
+    let cylinder = meshes.add(Cylinder::new(0.5, 1.0));
+    let sphere = meshes.add(Sphere::new(0.5).mesh().uv(14, 10));
+    let mut rounded = None;
+    let far_cylinder = meshes.add(Cylinder::new(0.5, 1.).mesh().resolution(10));
+    let far_sphere = meshes.add(Sphere::new(0.5).mesh().uv(8, 6));
+    let mut tiled = std::collections::HashMap::new();
+    // Textured cylinders (bamboo culms, #767) repeat their texture along the
+    // length, at both levels of detail, so distant stalks keep their nodes.
+    let mut tiled_cylinders = std::collections::HashMap::new();
     let mut palette = Vec::new();
     use crate::sim::maps::Texture;
     let mut groups = super::facade_batches::Batches::default();
@@ -2872,6 +3111,7 @@ fn spawn_map_visuals(
                         .clone()
                 },
             ),
+            Shape::Half { source, face } => meshes.add(half_mesh(source, face)),
             Shape::RoundedCylinder => rounded
                 .get_or_insert_with(|| meshes.add(rounded_cylinder()))
                 .clone(),
@@ -2920,7 +3160,7 @@ fn spawn_map_visuals(
             }
             Shape::Sphere if dune => None,
             Shape::Sphere => Some((sphere.clone(), far_sphere.clone(), size.max_element())),
-            Shape::Box | Shape::RoundedCylinder => None,
+            Shape::Box | Shape::RoundedCylinder | Shape::Half { .. } => None,
             Shape::Culm => culm
                 .as_ref()
                 .map(|(near, far, _)| (near.clone(), far.clone(), size.x)),
@@ -2944,115 +3184,14 @@ fn spawn_map_visuals(
             entity.insert(super::rustle::Rustle::new(prop, sway));
         }
     }
-    super::rustle::spawn_petals(commands, &cube, materials, &visuals.petals);
     if let Some(cells) = &mut cells {
         groups.spawn(commands, meshes, materials, cells);
-    }
-    let mut privet = None;
-    for model in &visuals.models {
-        let asset = model.name.file();
-        let scene = usize::from(model.name == Model::DistantFir);
-        let wind = match model.name {
-            Model::Shrub02 | Model::Shrub03 | Model::Shrub04 | Model::Shrub => Some(0.010),
-            Model::Fern02 | Model::Grass => Some(0.045),
-            Model::DistantFir => Some(0.006),
-            _ => None,
-        };
-        let pose = Transform::from_translation(Vec3::from_array(model.pos))
-            .with_rotation(Quat::from_array(model.rot))
-            .with_scale(Vec3::from_array(model.scale));
-        let mut entity = commands.spawn(pose);
-        // Large assemblies span several cells. Let Bevy cull their
-        // individual meshes rather than hiding them by their pivot.
-        if matches!(
-            model.name,
-            Model::Privet | Model::GarageCar | Model::BistroTable | Model::Bookcase
-        ) && let Some(cells) = &mut cells
-        {
-            cells.add(
-                &mut entity,
-                pose.translation,
-                2.5 * pose.scale.abs().max_element(),
-            );
-        }
-        if model.name == Model::Privet {
-            // The bundled privet is a single vertex-coloured primitive. Share
-            // both meshes and the original material across all hedge plants.
-            let (near, far, material) = privet.get_or_insert_with(|| {
-                let mesh = |path| {
-                    assets.load::<Mesh>(
-                        GltfAssetLabel::Primitive {
-                            mesh: 0,
-                            primitive: 0,
-                        }
-                        .from_asset(path),
-                    )
-                };
-                (
-                    mesh(asset),
-                    mesh("privet-far.glb"),
-                    assets.add(super::foliage::hedge_material()),
-                )
-            });
-            entity.insert((
-                Mesh3d(near.clone()),
-                MeshMaterial3d(material.clone()),
-                MeshDetail {
-                    near: near.clone(),
-                    far: far.clone(),
-                    // Switch when a 1.65 m plant spans about 60 px at 1440p.
-                    switch_distance: pose.scale.abs().max_element() * 35.,
-                },
-            ));
-        } else {
-            if let Some(strength) = wind {
-                entity.insert(super::foliage::WindSway::new(pose, strength));
-            }
-            entity.insert(SceneRoot(assets.load(
-                GltfAssetLabel::Scene(scene).from_asset(crate::map_art::path(asset)),
-            )));
-        }
-        if matches!(
-            model.name,
-            Model::DistantFir | Model::Fern02 | Model::Grass | Model::Shrub04
-        ) {
-            entity.insert(CastsNoShadow);
-        }
-        if model.concealment {
-            entity.insert(Concealment::Plants);
-        }
     }
     if let Some(mut cells) = cells {
         cells.index_rooms();
         commands.spawn(cells);
     }
-    for flag in &visuals.flags {
-        super::flag::spawn(commands, meshes, materials, assets, flag);
-    }
-    for fountain in &visuals.fountains {
-        super::fountain::spawn(commands, meshes, materials, fountain);
-    }
-    for mural in &visuals.murals {
-        super::mural::spawn(commands, meshes, materials, assets, mural);
-    }
-    for sign in &visuals.signs {
-        super::sign::spawn(commands, meshes, materials, assets, sign);
-    }
-    for light in &visuals.lights {
-        let [r, g, b] = light.color;
-        commands.spawn((
-            PointLight {
-                color: Color::srgb(r, g, b),
-                intensity: light.intensity,
-                range: light.range,
-                radius: light.radius,
-                ..default()
-            },
-            Transform::from_translation(Vec3::from_array(light.pos)),
-        ));
-    }
 }
-
 fn load_repeating_texture(assets: &AssetServer, path: &'static str) -> Handle<Image> {
     load_tiled_image(assets, path, true)
 }
@@ -3391,6 +3530,135 @@ fn build_terrain_mesh(terrain: &crate::sim::maps::TerrainMesh) -> Mesh {
 
 // Project each face in metres, keeping masonry courses horizontal on all walls.
 type MeshLevels = (Handle<Mesh>, Handle<Mesh>);
+
+// Clip a convex unit mesh through its centre. Duplicate the rim vertices
+// for a flat cap, preserving the original normals and UVs on the curved side.
+fn half_mesh(source: crate::sim::maps::Primitive, face: crate::sim::maps::FaceAxis) -> Mesh {
+    use crate::sim::maps::{FaceAxis::*, Primitive};
+    use bevy::mesh::{PrimitiveTopology, VertexAttributeValues};
+    let mesh: Mesh = match source {
+        Primitive::Sphere => Sphere::new(0.5).mesh().uv(24, 16),
+        Primitive::Cylinder => Cylinder::new(0.5, 1.).into(),
+        Primitive::RoundedCylinder => rounded_cylinder(),
+    };
+    let axis = match face {
+        PositiveX => Vec3::X,
+        NegativeX => Vec3::NEG_X,
+        PositiveY => Vec3::Y,
+        NegativeY => Vec3::NEG_Y,
+        PositiveZ => Vec3::Z,
+        NegativeZ => Vec3::NEG_Z,
+    };
+    let xyz = mesh
+        .attribute(Mesh::ATTRIBUTE_POSITION)
+        .unwrap()
+        .as_float3()
+        .unwrap();
+    let ns = mesh
+        .attribute(Mesh::ATTRIBUTE_NORMAL)
+        .unwrap()
+        .as_float3()
+        .unwrap();
+    let Some(VertexAttributeValues::Float32x2(uvs)) = mesh.attribute(Mesh::ATTRIBUTE_UV_0) else {
+        unreachable!()
+    };
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut uv = Vec::new();
+    let mut emit = |p: Vec3, n: Vec3, t: Vec2| {
+        positions.push(p.to_array());
+        normals.push(n.to_array());
+        uv.push(t.to_array());
+    };
+    let tangent = axis.any_orthonormal_vector();
+    let bitangent = axis.cross(tangent);
+    let indices: Vec<_> = mesh.indices().unwrap().iter().collect();
+    for tri in indices.chunks_exact(3) {
+        let mut polygon = Vec::with_capacity(4);
+        for k in 0..3 {
+            let i = tri[k];
+            let j = tri[(k + 1) % 3];
+            let a = Vec3::from(xyz[i]);
+            let b = Vec3::from(xyz[j]);
+            let (da, db) = (a.dot(axis), b.dot(axis));
+            let n = Vec3::from(ns[i]);
+            let t = Vec2::from(uvs[i]);
+            if da <= 1e-6 {
+                polygon.push((if da.abs() < 1e-6 { a - axis * da } else { a }, n, t));
+            }
+            if da * db < 0. && da.abs() > 1e-6 && db.abs() > 1e-6 {
+                let w = da / (da - db);
+                polygon.push((
+                    a.lerp(b, w),
+                    n.lerp(ns[j].into(), w).normalize_or_zero(),
+                    t.lerp(uvs[j].into(), w),
+                ));
+            }
+        }
+        if polygon.len() < 3 {
+            continue;
+        }
+        for k in 2..polygon.len() {
+            for (p, n, t) in [polygon[0], polygon[k - 1], polygon[k]] {
+                emit(p, n, t);
+            }
+        }
+        for k in 0..polygon.len() {
+            let a = polygon[k].0;
+            let b = polygon[(k + 1) % polygon.len()].0;
+            if a.dot(axis).abs() < 1e-6 && b.dot(axis).abs() < 1e-6 && b.cross(a).dot(axis) > 1e-9 {
+                for p in [Vec3::ZERO, b, a] {
+                    emit(
+                        p,
+                        axis,
+                        vec2(p.dot(tangent), p.dot(bitangent)) + Vec2::splat(0.5),
+                    );
+                }
+            }
+        }
+    }
+    Mesh::new(PrimitiveTopology::TriangleList, default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv)
+}
+
+#[test]
+fn flat_cuts_keep_the_opposite_curve_and_close_the_face() {
+    use crate::sim::maps::{FaceAxis::*, Primitive};
+    for source in [
+        Primitive::Sphere,
+        Primitive::Cylinder,
+        Primitive::RoundedCylinder,
+    ] {
+        for (face, axis) in [
+            (PositiveX, Vec3::X),
+            (NegativeY, Vec3::NEG_Y),
+            (PositiveZ, Vec3::Z),
+        ] {
+            let mesh = half_mesh(source, face);
+            let points = mesh
+                .attribute(Mesh::ATTRIBUTE_POSITION)
+                .unwrap()
+                .as_float3()
+                .unwrap();
+            let depth = |p: &[f32; 3]| Vec3::from(*p).dot(axis);
+            assert!(points.iter().all(|p| depth(p) <= 1e-5));
+            assert!(points.iter().any(|p| depth(p) < -0.49));
+            let mut area = 0.;
+            for tri in points
+                .chunks_exact(3)
+                .filter(|tri| tri.iter().all(|p| depth(p).abs() < 1e-5))
+            {
+                let a = Vec3::from(tri[0]);
+                let b = Vec3::from(tri[1]);
+                let c = Vec3::from(tri[2]);
+                area += (b - a).cross(c - a).dot(axis) * 0.5;
+            }
+            assert!((0.75..=1.01).contains(&area), "{source:?} {face:?} {area}");
+        }
+    }
+}
 
 /// Revolve a rounded shoulder inside the same unit bounds as a cylinder.
 fn rounded_cylinder() -> Mesh {

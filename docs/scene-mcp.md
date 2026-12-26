@@ -19,17 +19,17 @@ game and a loopback bridge. Only one bridge should run per OS user.
 | Pin what you aim at | F7 |
 | Type or paste a short request | Ctrl+V or Cmd+V, then Enter |
 | Dictate on Mac | In F7, tap Right Command or press Right Option to open a native field. If Flow consumes the shortcut, press Ctrl+D or Cmd+D first and dictate there. Review brings the transcript back to F7. Enter submits it. |
-| Walk and inspect | F7 or Esc, then click into the game |
+| Walk and inspect | F7 hides the panel while the agent continues on the pinned target. F7 again returns to the request. |
 | Bring back the last pin | Shift+F7 while the revision still matches |
 | Confirm a pending site, move or texture | Enter with an empty prompt |
-| Cancel a proposal | Esc |
+| Cancel | Ctrl+Esc or Cmd+Esc while waiting, Esc for a staged preview |
 | Undo across pins | Shift+Up |
 | Redo | Shift+Down |
-| Save offline | F6 and Save .map.json. This writes the map in this checkout. |
+| Save offline | Click **Save map** in F7 or press Ctrl+S or Cmd+S. This writes applied changes to the opened map file. |
 
 While F7 is open, typing takes priority over game shortcuts, including K for
 kits. The amber spinner indicates a submitted request is waiting for a reply.
-It does not indicate whether an agent is connected. Press F7 to cancel.
+It does not indicate whether an agent is connected. While walking online, stay within 4 m of the original viewpoint for server validation.
 
 Quick phrases run locally without a provider. Try “make this brick and 3 m
 tall”, “a bit lower”, “waist high”, “more leaves”, “lower branches”, “wider
@@ -73,8 +73,13 @@ the agent can call `ask_user_for_clarification` to show “The left post or the 
 in F7. It then calls `wait_for_instruction` again for your reply.
 
 In either workflow, review the proposal and press Enter or have the agent
-call `commit_preview`. This applies the edit to the current session. Use F6
-separately to save an offline map to disk.
+call `commit_preview`. This applies the edit to the current session. Use **Save map** in F7 to persist offline edits.
+
+At MCP initialization the agent receives a design guide with placement,
+material, grouping and surface treatment examples. Live geometry is supplied
+on inspection. Read `conversation` for prior exchanges and `brief` for the
+newest message. A new pin or provider switch clears the game-side conversation.
+The edit stack tracks applied changes separately.
 
 ## Give the agent context
 
@@ -134,6 +139,17 @@ Replace the example IDs with current IDs. Color is 24-bit RGB. Size is local
 XYZ in metres. Position, rotation and collision stay fixed. F7 shows a pending
 edit count. Enter applies the group, Esc cancels and undo restores the group.
 This edits map primitives. It cannot change vertices inside imported GLBs.
+
+To cap a curved primitive through its centre, set `flat_face` on a modify
+entry to `positive_x`, `negative_x`, `positive_y`, `negative_y`, `positive_z`
+or `negative_z`. The named local half is removed. Set `shape` to `sphere`
+in the same request to start from a box. A material can take a bundled
+`texture` and an `opacity` between 0 and 1.
+
+For a cosmetic treatment on a pinned hit plane use `details` with thin parts,
+`align_surface: true`, world offsets and local Z thickness. The editor aligns
+local +Z to the hit normal and adds 2 mm of clearance. This works best where
+the collision plane matches the visible face. It does not wrap around corners.
 
 ## Use a generated texture
 
@@ -232,7 +248,7 @@ Profiles live in `design.json` beside user settings. Enter a key at the hidden
 terminal prompt or supply `FC_DESIGN_KEY_LOCAL` or `FC_DESIGN_KEY_HOSTED`
 from a private environment. Leave the key blank for a local model that needs
 none. Profile files contain no keys. Ctrl+P or Cmd+P in F7 switches among the
-profiles supplied at launch. A free-text submission sends the brief, pinned
+profiles supplied at launch. A free-text submission sends the brief, up to six recent exchanges, pinned
 pose, selected solid and nearby geometry to that provider and may incur charges. The game
 validates returned changes before applying them. The provider cannot save
 files or execute commands through the design tools.
