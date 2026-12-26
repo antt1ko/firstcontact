@@ -1268,6 +1268,7 @@ fn launch(
                 (
                     respawn_message,
                     doors,
+                    spinners,
                     (panes, shards::update).chain(),
                     (record_matches, show_recording_indicator).chain(),
                     killcam::hud.after(respawn_message),
@@ -2262,6 +2263,8 @@ fn simulate(
                 if let Ok(mut pose) = plate.single_mut() {
                     pose.translation = map.move_plate(link.tick as f32 * net::DT);
                 }
+                // The server says when a spinner meets a body (#851).
+                map.spin_spinners(&[]);
             }
             Err(err) => {
                 c.marks.clear();
@@ -2312,9 +2315,10 @@ fn simulate(
         if let Some(door) = door {
             map.use_door(door);
         }
-        if !map.doors().is_empty() {
+        if !map.doors().is_empty() || !map.spinners().is_empty() {
             let body = (p.health.hp > 0).then_some((p.feet, p.height));
             map.swing_doors(body.as_slice());
+            map.spin_spinners(body.as_slice());
         }
         if input.launches(&p)
             && let Some(blast) = p.fire_grenade(&map)
@@ -2847,6 +2851,68 @@ fn record_matches(
             Err(e) => format!("The recording could not be saved: {e}"),
         };
         link.chat_log().notice(notice);
+    }
+}
+
+/// A spinner's model node, and how it stands at rest.
+struct SpinNode {
+    name: String,
+    entity: Entity,
+    rest: Transform,
+}
+
+/// Turns each spinner's model node as the map has it turned (#851, #852).
+/// The nodes are found by name once their model has loaded.
+fn spinners(
+    map: Res<Range>,
+    named: Query<(Entity, &Name), With<Children>>,
+    parents: Query<&ChildOf>,
+    globals: Query<&GlobalTransform>,
+    mut poses: Query<&mut Transform>,
+    mut nodes: Local<Vec<Option<SpinNode>>>,
+    mut frame: Local<u32>,
+) {
+    let spinners = map.spinners();
+    nodes.resize_with(spinners.len(), || None);
+    *frame = frame.wrapping_add(1);
+    for (spinner, slot) in spinners.iter().zip(nodes.iter_mut()) {
+        let lost = slot
+            .as_ref()
+            .is_none_or(|n| n.name != spinner.node || poses.get(n.entity).is_err());
+        if lost {
+            *slot = None;
+            // Look again every half second until the model has loaded.
+            if *frame % 30 != 1 {
+                continue;
+            }
+            let Some((entity, _)) = named.iter().find(|(_, name)| name.as_str() == spinner.node)
+            else {
+                continue;
+            };
+            let Ok(rest) = poses.get(entity) else {
+                continue;
+            };
+            *slot = Some(SpinNode {
+                name: spinner.node.clone(),
+                entity,
+                rest: *rest,
+            });
+        }
+        let Some(node) = slot else {
+            continue;
+        };
+        let parent = parents
+            .get(node.entity)
+            .ok()
+            .and_then(|c| globals.get(c.parent()).ok())
+            .map_or(bevy::math::Affine3A::IDENTITY, GlobalTransform::affine);
+        let turn = bevy::math::Affine3A::from_translation(spinner.pivot)
+            * bevy::math::Affine3A::from_axis_angle(spinner.axis, spinner.angle)
+            * bevy::math::Affine3A::from_translation(-spinner.pivot);
+        let local = parent.inverse() * turn * parent * node.rest.compute_affine();
+        if let Ok(mut pose) = poses.get_mut(node.entity) {
+            *pose = Transform::from_matrix(local.into());
+        }
     }
 }
 

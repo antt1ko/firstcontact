@@ -14,6 +14,8 @@ pub mod map_repair;
 pub mod maps;
 #[path = "solid_index.rs"]
 pub mod solid_index;
+#[path = "spinners.rs"]
+pub mod spinners;
 #[path = "surface_class.rs"]
 pub mod surface_class;
 

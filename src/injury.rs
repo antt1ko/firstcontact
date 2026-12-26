@@ -1008,6 +1008,12 @@ pub fn fly_moving<'a>(
             map.strike_pane(pane, ray);
         }
     }
+    // Spinners it met before any body turn (#851).
+    for &(spinner, before, point, ray, energy) in &path.spins {
+        if before <= reached {
+            map.strike_spinner(spinner, point, ray, energy * flight.power);
+        }
+    }
     if victim.is_some() {
         return victim;
     }
@@ -1023,6 +1029,10 @@ struct Path {
     /// Glass panes the bullet passes this tick (#366): the pane, the number
     /// of clear stretches before it, and the bullet's direction.
     panes: Vec<(usize, usize, Vec3)>,
+    /// Spinners the bullet meets this tick (#851): the spinner, the number
+    /// of clear stretches before it, where it met it, the bullet's direction
+    /// and its energy there.
+    spins: Vec<(usize, usize, Vec3, Vec3, f32)>,
     end: Vec3,
     travelled: f32,
     velocity: Vec3,
@@ -1068,6 +1078,7 @@ fn trace(map: &Range, flight: &mut Flight, dt: f32) -> Path {
     // surface the bullet cannot pass through ends it.
     let mut stretches = vec![];
     let mut panes = vec![];
+    let mut spins = vec![];
     let mut stop = None;
     let mut end = next;
     let mut travelled = 0.;
@@ -1096,6 +1107,9 @@ fn trace(map: &Range, flight: &mut Flight, dt: f32) -> Path {
                 ..segment
             });
             travelled += reach;
+            if can_pierce && let Some(spinner) = map.spinner_of(h.surface) {
+                spins.push((spinner, stretches.len(), h.point, ray, flight.energy));
+            }
             // Glass lets every round through for a fixed share of its
             // energy (#366).
             let pane = can_pierce.then(|| map.pane_of(h.surface)).flatten();
@@ -1131,6 +1145,7 @@ fn trace(map: &Range, flight: &mut Flight, dt: f32) -> Path {
     Path {
         stretches,
         panes,
+        spins,
         stop,
         end,
         travelled,
@@ -1173,7 +1188,11 @@ pub fn predict_static(map: &Range, shot: Shot, occupants: &[Vec3], dt: f32) -> O
                 c.distance(start + ray * along) < INTERCEPT_MARGIN
             })
         };
-        if path.stretches.iter().any(near) || path.stop.is_some_and(|h| h.name == "moving plate") {
+        // A spinner the shot meets may turn under it.
+        if path.stretches.iter().any(near)
+            || path.stop.is_some_and(|h| h.name == "moving plate")
+            || !path.spins.is_empty()
+        {
             return None;
         }
         if path.finish(&mut flight) {

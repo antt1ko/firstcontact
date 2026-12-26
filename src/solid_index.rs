@@ -57,14 +57,18 @@ pub struct Grid {
 }
 
 impl Grid {
-    pub fn build(solids: &[Solid]) -> Self {
+    pub fn build(solids: &[Solid], moving: &[u32]) -> Self {
         let mut boxes = Vec::with_capacity(solids.len());
         let mut always = Vec::new();
         let (mut lo, mut hi) = (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY));
         for (i, s) in solids.iter().enumerate() {
             let e = extent(s);
             let (min, max) = (s.pose.translation - e - PAD, s.pose.translation + e + PAD);
-            if MOVING.contains(&s.name) || !min.is_finite() || !max.is_finite() {
+            if MOVING.contains(&s.name)
+                || moving.contains(&(i as u32))
+                || !min.is_finite()
+                || !max.is_finite()
+            {
                 always.push(i as u32);
                 continue;
             }
@@ -242,9 +246,10 @@ impl Grid {
 /// The lazily built grid for a [`super::Range`]'s solids. Building the map
 /// pushes solids one by one, so the grid is built on the first query and
 /// rebuilt whenever the number of solids changes. Code that moves a solid
-/// must go through [`super::Range::solids_mut`], which drops the grid.
+/// must go through [`super::Range::solids_mut`], which drops the grid, or
+/// be marked moving first, like a spinner's solids (#851).
 #[derive(Default)]
-pub struct SolidIndex(RwLock<Option<Arc<Grid>>>);
+pub struct SolidIndex(RwLock<Option<Arc<Grid>>>, Vec<u32>);
 
 impl SolidIndex {
     pub fn grid(&self, solids: &[Solid]) -> Arc<Grid> {
@@ -253,7 +258,7 @@ impl SolidIndex {
         {
             return grid;
         }
-        let grid = Arc::new(Grid::build(solids));
+        let grid = Arc::new(Grid::build(solids, &self.1));
         if let Ok(mut slot) = self.0.write() {
             *slot = Some(grid.clone());
         }
@@ -263,6 +268,15 @@ impl SolidIndex {
     pub fn clear(&mut self) {
         if let Ok(slot) = self.0.get_mut() {
             *slot = None;
+        }
+    }
+
+    /// Keeps solid `i` out of the grid, so that every query tests it where
+    /// it stands and it may move without a rebuild.
+    pub fn mark_moving(&mut self, i: usize) {
+        self.clear();
+        if !self.1.contains(&(i as u32)) {
+            self.1.push(i as u32);
         }
     }
 }
