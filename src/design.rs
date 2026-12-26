@@ -4,7 +4,7 @@ use super::super::{Controls, browser, main_menu, settings};
 use super::{EditorSession, LevelEditor, Player, Range};
 use crate::net::{
     Client,
-    editing::{Action, Live, Patch, Plan, editable, movable},
+    editing::{Action, DELETE_STEP, Live, Patch, Plan, editable, movable},
 };
 use crate::sim::Hit;
 use bevy::{input::keyboard::KeyboardInput, prelude::*};
@@ -330,6 +330,12 @@ impl Studio {
         self.revision = map.4;
         if let Some((step, label)) = self.recording.take() {
             match step {
+                DELETE_STEP => {
+                    if self.cursor > 0 {
+                        self.cursor -= 1;
+                        self.log.remove(self.cursor);
+                    }
+                }
                 -1 => self.cursor = self.cursor.saturating_sub(1),
                 1 => self.cursor = (self.cursor + 1).min(self.log.len()),
                 _ => {
@@ -521,22 +527,27 @@ pub(in super::super) fn restore_keyboard(
 
 fn history_text(log: &[String], cursor: usize) -> String {
     let mut text = format!(
-        "HISTORY   Shift+Up undo ({cursor})   Shift+Down redo ({})",
-        log.len() - cursor
+        "HISTORY {cursor}/{}   Shift+Up/Down   Del remove",
+        log.len()
     );
-    for (i, label) in log[..cursor].iter().enumerate().rev().take(5) {
-        let marker = if i + 1 == cursor { ">" } else { " " };
-        text.push_str(&format!("\n{marker} {:02}  {label}", i + 1));
-    }
-    if cursor > 5 {
-        text.push_str(&format!("\n     ... {} earlier", cursor - 5));
-    }
-    // Step zero is the state before the oldest retained edit, not an undoable edit.
+    // Keep the starting point pinned and scroll only when leaving a page.
+    let start = cursor.saturating_sub(1) / 5 * 5;
+    let end = (start + 5).min(log.len());
     text.push_str(if cursor == 0 {
         "\n> 00  Starting point"
     } else {
         "\n  00  Starting point"
     });
+    if start > 0 {
+        text.push_str(&format!("\n     ... {start} earlier"));
+    }
+    for (i, label) in log.iter().enumerate().take(end).skip(start) {
+        let marker = if i + 1 == cursor { ">" } else { " " };
+        text.push_str(&format!("\n{marker} {:02}  {label}", i + 1));
+    }
+    if end < log.len() {
+        text.push_str(&format!("\n     ... {} later", log.len() - end));
+    }
     if log.is_empty() {
         #[cfg(target_os = "macos")]
         text.push_str("\nRight Cmd or Option / Ctrl+D field / Cmd+V paste");
@@ -980,6 +991,13 @@ pub(in super::super) fn update(
     if !visible || pin || reviewing || studio.pending.is_some() {
         typing.clear()
     } else {
+        let delete_edit = studio.line.is_empty()
+            && studio.cursor > 0
+            && studio.preview.is_none()
+            && studio.brief.is_empty()
+            && !shortcut
+            && (keys.just_pressed(Delete)
+                || (cfg!(target_os = "macos") && keys.just_pressed(Backspace)));
         for event in typing.read().filter(|e| {
             e.state.is_pressed() && !shortcut && !matches!(e.key_code, ArrowUp | ArrowDown)
         }) {
@@ -1005,7 +1023,7 @@ pub(in super::super) fn update(
             if let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
                 append_text(&mut studio.line, &text);
             }
-        } else if let Some(step) = history_step(&keys) {
+        } else if let Some(step) = history_step(&keys).or(delete_edit.then_some(DELETE_STEP)) {
             if let Err(e) = studio.submit(
                 link.as_deref_mut(),
                 s,
@@ -1342,20 +1360,20 @@ mod tests {
         assert!(s.conversation.is_empty());
     }
     #[test]
-    fn history_shows_the_applied_stack_newest_first_and_keeps_the_start() {
-        assert!(history_text(&[], 0).contains("> 00  Starting point"));
-        let edits = vec!["Paint".to_string(), "Resize".to_string()];
-        assert!(
-            history_text(&edits, 2).ends_with("> 02  Resize\n  01  Paint\n  00  Starting point")
-        );
-        let undo = history_text(&edits, 1);
-        assert!(undo.contains("redo (1)"));
-        assert!(!undo.contains("Resize"));
-        assert!(undo.ends_with("> 01  Paint\n  00  Starting point"));
-        assert!(history_text(&edits, 0).ends_with("redo (2)\n> 00  Starting point"));
-        let long = history_text(&vec!["Change".into(); 10], 10);
-        assert!(long.contains("> 10  Change"));
-        assert!(long.ends_with("... 5 earlier\n  00  Starting point"));
+    fn history_keeps_future_edits_and_moves_the_marker_in_arrow_order() {
+        let edits = ["Paint".into(), "Resize".into()];
+        for cursor in 0..=2 {
+            let text = history_text(&edits, cursor);
+            let rows: Vec<_> = text.lines().skip(1).collect();
+            assert_eq!(rows.len(), 3);
+            assert!(rows[cursor].starts_with('>'));
+            assert!(rows[0].ends_with("00  Starting point"));
+            assert!(rows[1].ends_with("01  Paint"));
+            assert!(rows[2].ends_with("02  Resize"));
+        }
+        let long = vec!["Change".into(); 10];
+        assert!(history_text(&long, 5).ends_with("> 05  Change\n     ... 5 later"));
+        assert!(history_text(&long, 6).contains("... 5 earlier\n> 06  Change"));
     }
 
     #[test]
@@ -1592,6 +1610,10 @@ mod tests {
         let moved = map.4;
         perform(&mut studio, &mut s, &mut map, step(-1)).unwrap();
         assert_eq!(&s.file.solids[n..], original);
+        let err = perform(&mut studio, &mut s, &mut map, step(DELETE_STEP)).unwrap_err();
+        assert!(err.contains("later edit"));
+        assert_eq!(studio.cursor, 1);
+        assert_eq!(&s.file.solids[n..], original);
         perform(&mut studio, &mut s, &mut map, step(1)).unwrap();
         assert_eq!(map.4, moved);
         perform(&mut studio, &mut s, &mut map, step(-1)).unwrap();
@@ -1606,6 +1628,14 @@ mod tests {
         assert!(perform(&mut studio, &mut s, &mut map, step(1)).is_err());
         perform(&mut studio, &mut s, &mut map, step(-1)).unwrap();
         assert_eq!(&s.file.solids[n..], original);
+        perform(&mut studio, &mut s, &mut map, step(DELETE_STEP)).unwrap();
+        assert_eq!(s.file.solids.len(), n);
+        assert_eq!(studio.cursor, 0);
+        assert_eq!(studio.log.len(), 1);
+        perform(&mut studio, &mut s, &mut map, step(1)).unwrap();
+        assert!(s.file.solids.len() > n);
+        perform(&mut studio, &mut s, &mut map, step(-1)).unwrap();
+        assert_eq!(s.file.solids.len(), n);
     }
 
     #[test]

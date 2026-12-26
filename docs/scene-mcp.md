@@ -111,9 +111,13 @@ The edit stack tracks applied changes separately.
    or press Enter in F7. Esc cancels. Always use the newest selection and
    refresh IDs after changes.
 5. Read `timeline.steps` and `timeline.cursor` from `inspect_selection`.
-   The cursor counts applied edits. F7 stacks them newest first above
-   `00 Starting point`, the state before the oldest retained edit. Undo pops
-   the top edit into redo. A new edit clears redo. Call `step_history` with
+   The cursor counts applied edits. F7 lists edits in order below
+   `00 Starting point`, the state before the oldest retained edit. Shift+Up and Shift+Down
+   move the marker and restore that state without removing rows. With the text
+   field empty, Delete removes the marked edit and moves back one step.
+   Later edits remain available unless they depend on the removed object,
+   in which case deletion is refused. The starting point cannot be deleted.
+   A new edit clears redo. Call `step_history` with
    `undo` or `redo` to move one step.
 
 For example, if inspection identifies solids 17 and 23 as the relevant

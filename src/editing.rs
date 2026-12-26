@@ -783,6 +783,13 @@ pub(super) fn receive(
 
 impl Change {
     fn install(self, file: &mut MapFile, level: Level) -> io::Result<Range> {
+        self.apply_to(file)?;
+        let mut world = file.to_range(level)?;
+        stamp(&mut world, file);
+        Ok(world)
+    }
+
+    fn apply_to(self, file: &mut MapFile) -> io::Result<()> {
         let change = self;
         let bad = || io::Error::other("Map edit out of sync. Rejoin to refresh.");
         if let Some((i, t)) = change.tile {
@@ -810,9 +817,7 @@ impl Change {
         }
         file.scenery.extend(change.grow);
         file.decorations.extend(change.add);
-        let mut world = file.to_range(level)?;
-        stamp(&mut world, file);
-        Ok(world)
+        Ok(())
     }
 }
 
@@ -828,7 +833,10 @@ pub struct Timeline {
     past: Vec<Step>,
     future: Vec<Step>,
 }
+pub const DELETE_STEP: i8 = -2;
+
 enum Transition {
+    Delete(Vec<Step>),
     New,
     Back,
     Forward,
@@ -858,7 +866,7 @@ impl Timeline {
                 .map_err(|e| e.to_string())?;
             return Ok((built, next, Transition::Forward));
         }
-        if patch.is_none() || step == Some(-1) {
+        if patch.is_none() || matches!(step, Some(-1 | DELETE_STEP)) {
             let prev = self.past.last().ok_or("Nothing to undo")?.clone();
             if patch.is_none()
                 && (prev.surface != req.surface
@@ -872,7 +880,12 @@ impl Timeline {
                 .map_err(|e| e.to_string())?
                 .ok_or("Nothing to undo")?;
             stamp(&mut built, &s.file);
-            return Ok((built, prev, Transition::Back));
+            let transition = if step == Some(DELETE_STEP) {
+                Transition::Delete(self.without_current(&s.file, &prev)?)
+            } else {
+                Transition::Back
+            };
+            return Ok((built, prev, transition));
         }
         let patch = patch.unwrap();
         let built = if let Some(action) = patch.action {
@@ -935,8 +948,96 @@ impl Timeline {
             Transition::New,
         ))
     }
+    // Replay later deltas on a private copy. Rebuild their inverse values so
+    // undoing a later edit cannot resurrect the deleted edit.
+    fn without_current(&self, file: &MapFile, removed: &Step) -> Result<Vec<Step>, String> {
+        if self.future.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut replay: MapFile =
+            serde_json::from_slice(&serde_json::to_vec(file).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        let mut future = self.future.clone();
+        let solids = removed
+            .after
+            .group
+            .as_ref()
+            .map_or(0, |(_, _, parts)| parts.len());
+        let dependent = "A later edit uses this object. Delete that edit first.";
+        let shift = |i: &mut usize, start: usize, count: usize| -> Result<(), String> {
+            if *i >= start {
+                if *i < start + count {
+                    return Err(dependent.into());
+                }
+                *i -= count;
+            }
+            Ok(())
+        };
+        for step in future.iter_mut().rev() {
+            let c = &mut step.after;
+            c.plants = replay.scenery.len();
+            c.details = replay.decorations.len();
+            let solid = |i: &mut usize| shift(i, file.solids.len(), solids);
+            if let Some((i, _)) = &mut c.tile {
+                solid(i)?;
+            }
+            step.entry = match &step.entry {
+                UndoEntry::Group(_, n) => {
+                    let start = replay.solids.len();
+                    c.group.as_mut().ok_or(dependent)?.0 = start;
+                    UndoEntry::Group(start, *n)
+                }
+                UndoEntry::Tile(..) => {
+                    let i = c.tile.as_ref().ok_or(dependent)?.0;
+                    UndoEntry::Tile(i, replay.surface_tiles.get(&i).cloned())
+                }
+                UndoEntry::Patch(..) => {
+                    let (i, _) = c.solid.as_mut().ok_or(dependent)?;
+                    solid(i)?;
+                    UndoEntry::Patch(
+                        *i,
+                        replay.solids[*i].clone(),
+                        replay.surface_tiles.get(i).cloned(),
+                    )
+                }
+                UndoEntry::Transform(_) => {
+                    let mut old = vec![];
+                    for (i, _) in &mut c.updates {
+                        solid(i)?;
+                        old.push((*i, replay.solids[*i].clone()));
+                    }
+                    UndoEntry::Transform(old)
+                }
+                UndoEntry::Appearance(_) => {
+                    let mut old = vec![];
+                    for (i, _) in &mut c.decorations {
+                        shift(i, file.decorations.len(), removed.after.add.len())?;
+                        old.push((*i, replay.decorations[*i].clone()));
+                    }
+                    UndoEntry::Appearance(old)
+                }
+                UndoEntry::Detail(point, ..) => {
+                    let mut old = vec![];
+                    for (i, _) in &mut c.rename {
+                        shift(i, file.scenery.len(), removed.after.grow.len())?;
+                        old.push((*i, replay.scenery[*i].name.clone()));
+                    }
+                    UndoEntry::Detail(*point, c.plants, c.details, old)
+                }
+                _ => return Err(dependent.into()),
+            };
+            c.clone().apply_to(&mut replay).map_err(|e| e.to_string())?;
+        }
+        Ok(future)
+    }
+
     fn commit(&mut self, step: Step, transition: Transition) {
         match transition {
+            Transition::Delete(future) => {
+                self.past.pop();
+                self.future = future;
+                return;
+            }
             Transition::Back => {
                 self.past.pop();
                 self.future.push(step);
@@ -1009,7 +1110,7 @@ impl Live {
         let mut s = EditorSession::from_map_file(world.3, PathBuf::new(), file)
             .map_err(|e| e.to_string())?;
         let (mut built, step, transition) = self.timeline.stage(&mut s, world, player, &req)?;
-        let change = if matches!(transition, Transition::Back) {
+        let change = if matches!(transition, Transition::Back | Transition::Delete(_)) {
             Change::capture(&s.file, &step.entry, true)?
         } else {
             step.after.clone()
