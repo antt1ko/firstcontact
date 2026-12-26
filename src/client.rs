@@ -3033,6 +3033,14 @@ fn position_rifle(
     rifle.scale = vec3(1.0, 1.0, p.rifle.specs().barrel_scale);
 }
 
+/// Whether the player looks through the M4A1's reflex sight, so its red dot
+/// takes the place of the white one (#856).
+fn reflex_dot_lit(p: &Player) -> bool {
+    rifle_in_hand(p.slot)
+        && rifle_models::Look::equipped(p) == rifle_models::Look::Coyote
+        && p.ads > 0.9
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn display(
     prefs: Res<settings::Settings>,
@@ -3097,6 +3105,9 @@ fn display(
     let obstruction = map.ray(p.eye(), offset.normalize(), offset.length() + 0.04);
     dot.0 = if obstruction.is_some_and(|h| p.eye().distance(h.point) <= offset.length()) {
         scene::color(0xff5726)
+    } else if reflex_dot_lit(&p) {
+        // The sight's own red dot marks the aim (#856).
+        Color::NONE
     } else {
         Color::WHITE
     };
@@ -3412,6 +3423,25 @@ mod tests {
             view.step(0., false);
             assert!(view.elapsed.is_none());
         }
+    }
+
+    #[test]
+    fn the_m4a1_red_dot_replaces_the_white_dot_only_when_aimed() {
+        let mut p = Player {
+            rifle: RifleVariant::Carbine,
+            slot: WeaponSlot::Rifle,
+            ads: 1.,
+            ..Player::default()
+        };
+        assert!(reflex_dot_lit(&p), "aimed through the M4A1's sight");
+        p.ads = 0.4;
+        assert!(!reflex_dot_lit(&p), "still raising the rifle");
+        p.ads = 1.;
+        p.rifle = RifleVariant::Service;
+        assert!(!reflex_dot_lit(&p), "the M16A4 keeps its iron sights");
+        p.rifle = RifleVariant::Carbine;
+        p.slot = WeaponSlot::Binoculars;
+        assert!(!reflex_dot_lit(&p), "no rifle in hand");
     }
 
     #[test]

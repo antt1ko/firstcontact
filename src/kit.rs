@@ -55,6 +55,16 @@ const MODULAR_RIFLES: [(Look, &str, &str); 4] = [
     (Look::Midnight, "rifle-midnight", "magazine-midnight"),
 ];
 const GLOVES: &str = "kit/hands-view.glb";
+/// Where the M4A1's reflex sight lights its dot: on the sight line, just
+/// behind the glass (#856). Aiming puts the eye on the rifle's -Z axis.
+pub const REFLEX_DOT: Vec3 = vec3(0., 0., -0.3405);
+/// Two and a half milliradians across at the glass, a few pixels when aimed.
+const REFLEX_DOT_RADIUS: f32 = 0.00045;
+
+/// The lit red dot of the M4A1's reflex sight. It faces the eye, so only the
+/// shooter sees it, and keeps its own unlit material.
+#[derive(Component)]
+pub struct ReflexDot;
 const SUPPORT_SURFACES: usize = 3;
 
 pub fn view(gun: &mut ChildSpawnerCommands, assets: &AssetServer) {
@@ -71,6 +81,21 @@ pub fn view(gun: &mut ChildSpawnerCommands, assets: &AssetServer) {
             Transform::from_translation(MAG),
         ));
     }
+    gun.spawn((
+        Mesh3d(assets.add(Circle::new(REFLEX_DOT_RADIUS).mesh().resolution(24).build())),
+        MeshMaterial3d(assets.add(StandardMaterial {
+            base_color: Color::srgb(1., 0.08, 0.04),
+            unlit: true,
+            ..default()
+        })),
+        Transform::from_translation(REFLEX_DOT),
+        RifleLook {
+            look: Look::Coyote,
+            owner: Owner::Local,
+        },
+        ReflexDot,
+        bevy::light::NotShadowCaster,
+    ));
     gun.spawn(RifleSlot {
         owner: Owner::Local,
         stretch: false,
@@ -303,7 +328,7 @@ pub fn shadow_only_plugin(app: &mut App) {
 pub fn shadow_casters(
     mut commands: Commands,
     shadow_only: Res<ShadowOnlyMaterial>,
-    added: Query<Entity, Added<Mesh3d>>,
+    added: Query<Entity, (Added<Mesh3d>, Without<ReflexDot>)>,
     parents: Query<&ChildOf>,
     held: Query<(), Or<(With<scene::Rifle>, With<super::binoculars::ViewHand>)>>,
     looks: Query<&RifleLook>,
@@ -1506,6 +1531,97 @@ mod tests {
             assert!(samples > 0, "missing eyelid surface");
             assert!(light / samples as f32 > 0.7, "visor shadow on exposed skin");
         }
+    }
+
+    #[test]
+    fn the_m4a1_reflex_sight_shows_its_red_dot_through_a_slim_clear_hood() {
+        use avian3d::parry::{
+            query::{Ray, RayCast},
+            shape::Triangle,
+        };
+        use gltf::material::AlphaMode;
+
+        // The window's inner edges and the glass, in the model's metres.
+        const WINDOW_X: f32 = 0.0202;
+        const WINDOW_TOP: f32 = 0.0262;
+        let model = gltf::Gltf::open("assets/kit/rifle-coyote.glb").unwrap();
+        let mut solid = Vec::new();
+        let mut hood = Vec::new();
+        let mut glass = f32::MIN;
+        for node in model.scenes().next().unwrap().nodes() {
+            let transform = Mat4::from_cols_array_2d(&node.transform().matrix());
+            for part in node.mesh().unwrap().primitives() {
+                let reader = part.reader(|_| model.blob.as_deref());
+                let vertices: Vec<Vec3> = reader
+                    .read_positions()
+                    .unwrap()
+                    .map(|p| transform.transform_point3(Vec3::from_array(p)))
+                    .collect();
+                let surface = part.material();
+                if surface.alpha_mode() == AlphaMode::Blend {
+                    glass = vertices.iter().map(|v| v.z).fold(glass, f32::max);
+                    continue;
+                }
+                if surface.name() == Some("Coyote tan reflex hood") {
+                    hood.extend(vertices.iter().copied());
+                }
+                let indices: Vec<_> = reader.read_indices().unwrap().into_u32().collect();
+                for face in indices.as_chunks::<3>().0 {
+                    let [a, b, c] = face.map(|i| vertices[i as usize].into());
+                    solid.push(Triangle::new(a, b, c));
+                }
+            }
+        }
+
+        // The dot sits on the sight line, inside the hood, just behind the glass.
+        let rear = hood.iter().map(|v| v.z).fold(f32::MIN, f32::max);
+        assert_eq!((REFLEX_DOT.x, REFLEX_DOT.y), (0., 0.));
+        assert!(
+            REFLEX_DOT.z > glass && REFLEX_DOT.z < rear,
+            "dot at {}",
+            REFLEX_DOT.z
+        );
+        assert!(REFLEX_DOT.z - glass < 0.002, "the dot lies on the glass");
+
+        // Aimed, the eye sees past the glass to the target, with no front
+        // sight post or ears standing in the window (#856).
+        for i in -4..=4 {
+            for j in -1..=6 {
+                let across = vec3(i as f32 * 0.011, j as f32 * 0.0105, -1.).normalize();
+                let ray = Ray::new(Vec3::ZERO.into(), across.into());
+                let blocked = solid.iter().any(|t| t.intersects_local_ray(&ray, f32::MAX));
+                assert!(
+                    !blocked,
+                    "something stands in the sight picture along {across}"
+                );
+            }
+        }
+
+        // The arch over the window is at most 7 mm thick at the sides and
+        // over the top (#855). The base clamped to the rail stays full width.
+        let arch: Vec<_> = hood.iter().filter(|v| v.y > 0.).collect();
+        let side = arch.iter().map(|v| v.x.abs()).fold(0., f32::max);
+        let roof = hood.iter().map(|v| v.y).fold(f32::MIN, f32::max);
+        assert!(
+            side - WINDOW_X < 0.007,
+            "hood sides {} mm",
+            (side - WINDOW_X) * 1e3
+        );
+        assert!(
+            roof - WINDOW_TOP < 0.007,
+            "hood roof {} mm",
+            (roof - WINDOW_TOP) * 1e3
+        );
+        assert!(
+            side - WINDOW_X > 0.003 && roof - WINDOW_TOP > 0.003,
+            "hood too thin"
+        );
+        let base = hood
+            .iter()
+            .filter(|v| v.y < -0.02)
+            .map(|v| v.x.abs())
+            .fold(0., f32::max);
+        assert!(base > 0.03, "the base narrowed to {base}");
     }
 
     #[test]
