@@ -140,7 +140,26 @@ fn append_text(line: &mut String, text: &str) {
     line.extend(text.chars().filter(|c| !c.is_control()).take(room));
 }
 
+// Wait for release so Cmd+V and other chords never open the dialog.
+#[cfg(target_os = "macos")]
+fn right_cmd_tapped(keys: &ButtonInput<KeyCode>, armed: &mut bool) -> bool {
+    use KeyCode::SuperRight;
+    if keys.just_pressed(SuperRight) {
+        *armed = true;
+    }
+    if keys
+        .get_pressed()
+        .chain(keys.get_just_pressed())
+        .any(|key| *key != SuperRight)
+    {
+        *armed = false;
+    }
+    keys.just_released(SuperRight) && std::mem::take(armed)
+}
+
 pub(in super::super) struct Studio {
+    #[cfg(target_os = "macos")]
+    right_cmd_tap: bool,
     #[cfg(target_os = "macos")]
     dialog: Option<(u64, std::thread::JoinHandle<Option<String>>)>,
     dir: Option<PathBuf>,
@@ -167,6 +186,8 @@ impl Default for Studio {
     fn default() -> Self {
         Self {
             dir: std::env::var_os("FC_DESIGN_DIR").map(PathBuf::from),
+            #[cfg(target_os = "macos")]
+            right_cmd_tap: false,
             #[cfg(target_os = "macos")]
             dialog: None,
             profiles: std::env::var("FC_DESIGN_PROVIDER")
@@ -667,6 +688,10 @@ pub(in super::super) fn update(
         Display::None
     };
     if !editor.designing {
+        #[cfg(target_os = "macos")]
+        {
+            studio.right_cmd_tap = false;
+        }
         typing.clear();
         if let Some(r) = request {
             let _ = studio.reply(
@@ -704,7 +729,8 @@ pub(in super::super) fn update(
                 studio.status = "No transcript. Type or paste with Cmd+V.".into();
             }
         }
-        if (keys.just_pressed(AltRight) || (shortcut && keys.just_pressed(KeyD)))
+        let tap = right_cmd_tapped(&keys, &mut studio.right_cmd_tap);
+        if (tap || keys.just_pressed(AltRight) || (shortcut && keys.just_pressed(KeyD)))
             && studio.dialog.is_none()
         {
             studio.ticket += 1;
@@ -1007,7 +1033,7 @@ pub(in super::super) fn update(
                 text
             }
             #[cfg(target_os = "macos")]
-            5 => "Right Option dictate  /  Cmd+D field  /  Cmd+V paste".into(),
+            5 => "Right Cmd or Option / Ctrl+D field / Cmd+V paste".into(),
             #[cfg(not(target_os = "macos"))]
             5 => "Ctrl+V paste  /  Ctrl+Z undo  /  Ctrl+Shift+Z redo".into(),
             _ if !studio.profiles.is_empty() => {

@@ -18,7 +18,7 @@ game and a loopback bridge. Only one bridge should run per OS user.
 | --- | --- |
 | Pin what you aim at | F7 |
 | Type or paste a short request | Ctrl+V or Cmd+V, then Enter |
-| Dictate on Mac | Right Option in F7 opens a native field. If Flow consumes the shortcut, press Cmd+D first and dictate there. Review brings the transcript back to F7. Enter submits it. |
+| Dictate on Mac | In F7, tap Right Command or press Right Option to open a native field. If Flow consumes the shortcut, press Ctrl+D or Cmd+D first and dictate there. Review brings the transcript back to F7. Enter submits it. |
 | Walk and inspect | F7 or Esc, then click into the game |
 | Bring back the last pin | Shift+F7 while the revision still matches |
 | Confirm a pending site, move or texture | Enter with an empty prompt |
