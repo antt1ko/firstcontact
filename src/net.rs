@@ -2377,6 +2377,8 @@ struct Peer {
     told_iff: Option<Iff>,
     /// The glass panes' states this client was last told (#366).
     told_panes: Option<crate::sim::glass::PaneStates>,
+    /// The spinner epoch and count this client was last told (#851).
+    told_spins: Option<(u32, usize)>,
     told_environment: Option<crate::weather::Environment>,
     /// Wrong `/login` passwords on this connection.
     failed_logins: u8,
@@ -3280,6 +3282,7 @@ fn start_match(
 ) {
     map.reset_doors();
     map.reset_panes();
+    map.reset_spinners();
     combat.reset();
     for row in scores.iter_mut() {
         row.kills = 0;
@@ -3784,6 +3787,17 @@ pub fn serve_with_art(
                 && p.wire.send(&transport::Reply::Panes(panes.clone())).is_ok()
             {
                 p.told_panes = Some(panes.clone());
+            }
+        }
+        // Spinners turn alike everywhere once told how they stand, so the
+        // server speaks only when a shot, a body or a round changes them.
+        if !map.spinners().is_empty() {
+            let spins = map.spin_states();
+            let told = Some((spins.epoch, spins.states.len()));
+            for p in peers.iter_mut().filter(|p| p.told_spins != told) {
+                if p.wire.send(&transport::Reply::Spins(spins.clone())).is_ok() {
+                    p.told_spins = told;
+                }
             }
         }
         while let Ok(maps) = map_updates.try_recv() {
@@ -4655,7 +4669,7 @@ pub fn serve_with_art(
         // Doors move after everyone has, and wait for anyone in their way
         // (#270). The first soldier to use a door this tick decides it.
         map.use_doors(&door_users);
-        if !map.doors().is_empty() {
+        if !map.doors().is_empty() || !map.spinners().is_empty() {
             let bodies: Vec<_> = peers
                 .iter()
                 .map(|p| &p.player)
@@ -4664,6 +4678,8 @@ pub fn serve_with_art(
                 .map(|p| (p.feet, p.height))
                 .collect();
             map.swing_doors(&bodies);
+            // Spinners turn the same way, and bounce off anyone in the way (#851).
+            map.spin_spinners(&bodies);
         }
         // Bots hear this tick's gunfire before they next think. They ignore
         // their own team's shots.
@@ -5336,6 +5352,7 @@ pub fn serve_with_art(
                 owe_maps: true,
                 told_iff: None,
                 told_panes: None,
+                told_spins: None,
                 told_environment: None,
                 failed_logins: 0,
                 throttle: default(),
@@ -5941,6 +5958,9 @@ mod prediction {
                 map.set_door_states(&state.doors);
                 if let Some(panes) = &self.channel.panes {
                     map.set_pane_states(panes);
+                }
+                if let Some(spins) = self.channel.spins.take() {
+                    map.set_spin_states(&spins.states);
                 }
                 self.others = state.others;
                 (self.grenades, self.smoking) = state.grenades.into_iter().unzip();
@@ -8624,6 +8644,7 @@ mod tests {
             owe_maps: true,
             told_iff: None,
             told_panes: None,
+            told_spins: None,
             told_environment: None,
             failed_logins: 0,
             stats: None,
@@ -9374,8 +9395,8 @@ mod tests {
         let encoded =
             transport::encode(&transport::Reply::Welcome(Level::Embassy, 3, revision)).unwrap();
         assert!(
-            encoded.starts_with(b"FC63"),
-            "expected FC63 tag, got {:?}",
+            encoded.starts_with(b"FC64"),
+            "expected FC64 tag, got {:?}",
             &encoded[..4.min(encoded.len())]
         );
         match transport::decode::<transport::Reply>(&encoded).unwrap() {
@@ -9397,7 +9418,7 @@ mod tests {
             b"FC29", b"FC30", b"FC31", b"FC32", b"FC33", b"FC34", b"FC35", b"FC36", b"FC37",
             b"FC38", b"FC39", b"FC40", b"FC41", b"FC42", b"FC43", b"FC44", b"FC45", b"FC46",
             b"FC47", b"FC48", b"FC49", b"FC50", b"FC51", b"FC52", b"FC53", b"FC54", b"FC55",
-            b"FC56", b"FC57", b"FC58", b"FC59", b"FC60", b"FC61", b"FC62",
+            b"FC56", b"FC57", b"FC58", b"FC59", b"FC60", b"FC61", b"FC62", b"FC63",
         ] {
             let mut legacy = tag.to_vec();
             legacy.extend_from_slice(&[0; 8]);

@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const VERSION: &[u8] = b"FC63";
+const VERSION: &[u8] = b"FC64";
 /// Most map slugs a client keeps from one map list.
 pub(super) const MAX_MAPS: usize = 256;
 /// Largest snapshot sent as one datagram; bigger ones go over TCP.
@@ -114,6 +114,9 @@ pub(super) enum Reply {
     /// The binocular marks this player and their team see, whenever they
     /// change (#680). Kept out of the snapshot, which has no room left.
     Marks(Vec<bevy::math::Vec3>),
+    /// Every spinner's state, when a shot, a body or a new round changes it
+    /// in a way the client cannot foresee (#851).
+    Spins(crate::sim::spinners::SpinStates),
 }
 
 pub(super) struct Route {
@@ -292,6 +295,9 @@ pub(super) struct Channel {
     pub iff: Option<super::Iff>,
     /// The glass panes' states the server last sent (#366).
     pub panes: Option<crate::sim::glass::PaneStates>,
+    /// The spinners' states the server last sent and the client has not
+    /// yet applied (#851).
+    pub spins: Option<crate::sim::spinners::SpinStates>,
     /// The time of day and weather the server last sent (#491).
     pub environment: crate::weather::Environment,
     /// Joined with a lobby-signed ticket rather than a bare nickname.
@@ -472,6 +478,7 @@ impl Channel {
                 (_, false, Reply::Supplies(rows)) => self.supplies = rows,
                 (_, false, Reply::Marks(marks)) => self.marks = marks,
                 (_, false, Reply::Panes(states)) => self.panes = Some(states),
+                (_, false, Reply::Spins(states)) => self.spins = Some(states),
                 (_, false, Reply::Environment(env)) => self.environment = env,
                 (_, false, Reply::Scores(rows)) => {
                     self.downed = rows

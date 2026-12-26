@@ -110,6 +110,9 @@ pub struct MapFile {
     /// Glass panes that shots pass through and break (#366).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub windows: Vec<WindowData>,
+    /// Props that shots set turning about an axle (#851, #852).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spinners: Vec<SpinnerData>,
     /// Lettered signs such as street names (#521). Visual only, and older
     /// clients ignore them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -300,6 +303,30 @@ pub const MAX_WINDOWS: usize = 32;
 
 /// Most flags a map may have.
 pub const MAX_FLAGS: usize = 8;
+
+/// A prop that shots set turning about an axle (#851, #852): the box solids
+/// whose centres lie on the axle turn together, and the client turns the
+/// model node of the same name with them.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
+pub struct SpinnerData {
+    /// The name of the node, in one of the map's models, that turns.
+    pub node: String,
+    /// A point on the axle: `[x, y, z]`.
+    pub pivot: [f32; 3],
+    /// The axle's direction.
+    pub axis: [f32; 3],
+    /// How far from the axle a solid's centre may lie and still turn.
+    pub reach: f32,
+    /// How long the spinner is along its axle, centred on the pivot.
+    pub length: f32,
+    /// Only solids of this name turn, such as `wood` to leave out the axle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solid: Option<String>,
+    /// Moment of inertia about the axle, in kg m².
+    pub inertia: f32,
+    /// Bearing friction, in radians a second lost each second.
+    pub friction: f32,
+}
 
 /// A cloth flag hung from a pole (#354). The client draws it as a
 /// subdivided sheet that a travelling wave moves, so it reads as fabric in
@@ -907,6 +934,10 @@ pub struct MapDetails {
     pub fountains: Vec<FountainData>,
     /// Street-art murals (#520).
     pub murals: Vec<MuralData>,
+    /// Props that shots set turning, and how they stand (#851).
+    pub spinners: Vec<super::spinners::Spinner>,
+    /// Counts the spinner events a client cannot foresee (#851).
+    pub spin_epoch: u32,
 }
 
 /// True when `slug` is a safe map identifier (`1..=32` lowercase ASCII letters,
@@ -1546,6 +1577,36 @@ impl MapFile {
                 )));
             }
         }
+        if self.spinners.len() > super::spinners::MAX_SPINNERS {
+            return Err(invalid(format!(
+                "too many spinners (max {})",
+                super::spinners::MAX_SPINNERS
+            )));
+        }
+        for (i, s) in self.spinners.iter().enumerate() {
+            for c in s.pivot {
+                check_coord("spinner", i, "pivot", c, MAX_COORD)?;
+            }
+            let axis = Vec3::from_array(s.axis);
+            if !axis.is_finite() || axis.length() < 0.5 || axis.length() > 2. {
+                return Err(invalid(format!("spinner {i} invalid axis {:?}", s.axis)));
+            }
+            if !(0.0..=5.).contains(&s.reach) || !(0.01..=10.).contains(&s.length) {
+                return Err(invalid(format!("spinner {i} invalid reach or length")));
+            }
+            if !(0.001..=10_000.).contains(&s.inertia) || !(0.0..=100.).contains(&s.friction) {
+                return Err(invalid(format!("spinner {i} invalid inertia or friction")));
+            }
+            if s.node.is_empty() || s.node.len() > 64 {
+                return Err(invalid(format!("spinner {i} invalid node name")));
+            }
+            if s.solid
+                .as_deref()
+                .is_some_and(|n| !SOLID_NAMES.contains(&n))
+            {
+                return Err(invalid(format!("spinner {i} unknown solid {:?}", s.solid)));
+            }
+        }
         Ok(())
     }
 
@@ -1604,6 +1665,8 @@ impl MapFile {
             signs: self.signs.clone(),
             fountains: self.fountains.clone(),
             murals: self.murals.clone(),
+            spinners: Vec::new(),
+            spin_epoch: 0,
         };
         for s in &self.solids {
             let name = intern_solid(&s.name).unwrap();
@@ -1691,6 +1754,10 @@ impl MapFile {
         }
         for w in &self.windows {
             range.add_window(w);
+        }
+        // Spinners claim solids already on the map, so they come last.
+        for s in &self.spinners {
+            range.add_spinner(s);
         }
         Ok(range)
     }
@@ -4219,6 +4286,75 @@ mod tests {
     /// The noughts-and-crosses blocks have been spun and came to rest at
     /// random angles on their axles (#813). Each block stops a shot, and the
     /// cracks between turned blocks let shots through.
+    #[test]
+    fn embassy_blocks_and_carousel_spin_when_shot() {
+        use crate::injury;
+        use bevy::math::vec3;
+        let map = fixture(Level::Embassy);
+        let mut world = map.to_range(Level::Embassy).expect("embassy validates");
+        let spinners = world.spinners().to_vec();
+        assert_eq!(spinners.len(), 19);
+        // Each block turns its own wooden body, never the axle or a collar.
+        for s in &spinners[..18] {
+            assert!(s.node.contains(" block "), "{}", s.node);
+            assert_eq!(s.solids.len(), 1, "{}", s.node);
+            let solid = &world.0[s.solids[0].0];
+            assert_eq!((solid.name, solid.size.y), ("wood", 0.362), "{}", s.node);
+            assert!(
+                solid.pose.translation.distance(s.pivot) < 1e-4,
+                "{}",
+                s.node
+            );
+        }
+        // The carousel turns its deck, centre post and handles.
+        let carousel = &spinners[18];
+        assert_eq!(carousel.node, "Carousel");
+        assert_eq!(carousel.solids.len(), 30);
+        // Fire a rifle round at a block on its edge from in front of board 1:
+        // the board stands at x = -4.6 and faces +X.
+        let fire = |world: &mut Range, eye: Vec3, aim: Vec3| {
+            let rot = Quat::from_rotation_arc(Vec3::NEG_Z, (aim - eye).normalize());
+            let shot = world.shoot(eye, rot, vec3(0., 0., -0.4));
+            let mut flight = injury::launch(world, shot, std::iter::empty());
+            while injury::fly(world, &mut flight, std::iter::empty(), crate::net::DT).is_none() {}
+        };
+        let block = spinners
+            .iter()
+            .position(|s| s.node.ends_with("1 block 11"))
+            .unwrap();
+        let centre = spinners[block].pivot;
+        let speed = |world: &mut Range, dy: f32| {
+            world.reset_spinners();
+            fire(world, centre + vec3(6., dy, 0.), centre + Vec3::Y * dy);
+            world.spinners()[block].speed
+        };
+        let (edge, middle, below) = (
+            speed(&mut world, 0.12),
+            speed(&mut world, 0.02),
+            speed(&mut world, -0.12),
+        );
+        assert!(
+            edge.abs() > 3. * middle.abs() && edge.abs() > 5.,
+            "{edge} {middle}"
+        );
+        assert!(edge * below < 0., "{edge} {below}");
+        // Only the block shot turns.
+        assert_eq!(world.spinners().iter().filter(|s| s.speed != 0.).count(), 1);
+        // A round at the edge of the carousel's deck turns it a little, and it stops.
+        world.reset_spinners();
+        let rim = carousel.pivot + vec3(1.1, -0.3, 0.);
+        fire(&mut world, rim + vec3(0., 0.6, 5.), rim);
+        let turn = world.spinners()[18].speed;
+        assert!((0.1..1.5).contains(&turn.abs()), "{turn}");
+        for _ in 0..64 * 8 {
+            world.spin_spinners(&[]);
+        }
+        let s = &world.spinners()[18];
+        assert_eq!(s.speed, 0.);
+        let angle = s.angle.min(std::f32::consts::TAU - s.angle);
+        assert!((0.05..1.5).contains(&angle), "{}", s.angle);
+    }
+
     #[test]
     fn embassy_noughts_and_crosses_blocks_rest_turned_with_open_cracks() {
         // Board-space rows and columns of the block axles.
