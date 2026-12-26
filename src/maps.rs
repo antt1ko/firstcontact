@@ -581,6 +581,9 @@ pub enum Model {
     /// The Temple's near cherry trunks, limbs and twigs (#841), placed at
     /// the world origin: one mesh per tree.
     CherryWood,
+    /// The Temple backdrop's five- and three-storey pagodas (#842).
+    Pagoda5,
+    Pagoda3,
 }
 
 impl Model {
@@ -611,6 +614,8 @@ impl Model {
             Self::PavilionRoof => "temple-roof.glb",
             Self::Distillery => "embassy-distillery.glb",
             Self::CherryWood => "temple-cherry-wood.glb",
+            Self::Pagoda5 => "temple-pagoda-5.glb",
+            Self::Pagoda3 => "temple-pagoda-3.glb",
         }
     }
 }
@@ -6516,13 +6521,81 @@ mod temple_tests {
             let (x, z) = plan(u, v);
             assert!(t.sample(x, z).unwrap().0 > 35., "mountain at ({u}, {v})");
         }
-        // Distant pagodas: tall red towers well outside the bounds.
+        // Distant pagodas: tall towers well outside the bounds.
         let pagodas = file
-            .decorations
+            .models
             .iter()
-            .filter(|d| d.material.color == 0xA4423A && d.pos[0].abs().max(d.pos[2].abs()) > 100.)
+            .filter(|m| matches!(m.name, Model::Pagoda5 | Model::Pagoda3))
+            .filter(|m| m.pos[0].abs().max(m.pos[2].abs()) > 100.)
             .count();
         assert!(pagodas >= 4, "{pagodas} pagodas");
+    }
+
+    /// #842: each distant pagoda is a detailed model whose stone podium
+    /// stands on a level terrace, its foundation buried in the ground, and
+    /// no tree grows through it.
+    #[test]
+    fn temple_pagodas_stand_on_level_terraces() {
+        let (file, map) = temple();
+        let t = map.5.terrain.as_ref().unwrap();
+        let pagodas: Vec<_> = file
+            .models
+            .iter()
+            .filter(|m| matches!(m.name, Model::Pagoda5 | Model::Pagoda3))
+            .collect();
+        assert_eq!(pagodas.len(), 6);
+        for name in [Model::Pagoda5, Model::Pagoda3] {
+            let raw = std::fs::read(bundled(Path::new("assets").join(name.file()))).unwrap();
+            let len = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
+            let doc: serde_json::Value = serde_json::from_slice(&raw[20..20 + len]).unwrap();
+            let accessor = |i: &serde_json::Value| &doc["accessors"][i.as_u64().unwrap() as usize];
+            let (mut low, mut high, mut triangles) = (f64::MAX, f64::MIN, 0);
+            for mesh in doc["meshes"].as_array().unwrap() {
+                for part in mesh["primitives"].as_array().unwrap() {
+                    let position = accessor(&part["attributes"]["POSITION"]);
+                    low = low.min(position["min"][1].as_f64().unwrap());
+                    high = high.max(position["max"][1].as_f64().unwrap());
+                    triangles += accessor(&part["indices"])["count"].as_u64().unwrap() / 3;
+                    assert!(
+                        part["attributes"]["COLOR_0"].is_u64(),
+                        "{name:?} is vertex coloured"
+                    );
+                }
+            }
+            // The foundation reaches well below the terrace, and the spire
+            // rises far above it; the model is detailed but stays cheap.
+            assert!(low < -2., "{name:?} foundation bottom {low}");
+            assert!(high > 15., "{name:?} top {high}");
+            assert!(
+                (5_000..40_000).contains(&triangles),
+                "{name:?} {triangles} triangles"
+            );
+        }
+        for pagoda in &pagodas {
+            let [x, y, z] = pagoda.pos;
+            let s = pagoda.scale[0];
+            // The podium, its steps and the lanterns (7.5 m at scale 1, on
+            // any side) stand on level ground at the model's origin.
+            let reach = 7.5 * s;
+            for i in 0..=8 {
+                for j in 0..=8 {
+                    let (dx, dz) = (reach * (i as f32 / 4. - 1.), reach * (j as f32 / 4. - 1.));
+                    let ground = t.sample(x + dx, z + dz).unwrap().0;
+                    assert!(
+                        (ground - y).abs() < 0.05,
+                        "pagoda at ({x}, {z}): ground {ground} at ({dx}, {dz}), terrace {y}"
+                    );
+                }
+            }
+            for tree in &file.scenery {
+                let d = (tree.pos[0] - x).abs().max((tree.pos[2] - z).abs());
+                assert!(
+                    d > reach + 1.,
+                    "a {} grows through the pagoda at ({x}, {z})",
+                    tree.name
+                );
+            }
+        }
     }
 
     #[test]

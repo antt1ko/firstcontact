@@ -5,7 +5,9 @@
 //! North-up: world -Z points up the panel and +X to the right. The panel
 //! is a window [`radius`] metres from its centre to each edge, centred on
 //! the player until the chart edge (#225). It spans [`VIEW`] metres, or
-//! [`VIEW_SHARE`] of a larger map's longer side (#309).
+//! [`VIEW_SHARE`] of a larger map's longer side (#309). A map closed by
+//! invisible perimeter walls charts the square inside them, outlined at
+//! the walls, so the view scrolls out to where the map ends (#869).
 //!
 //! Living teammates show as arrowheads in their team color at their
 //! current position, pointing where they face (#522).
@@ -274,9 +276,18 @@ fn chart(map: &Range, res: impl Fn(Vec2) -> u32) -> Option<Grid> {
             .ok()
             .map(|grid| grid.resample(res(grid.span)));
     }
+    let barrier = |solid: &Solid| {
+        solid
+            .collision_only
+            .then(|| chart::barrier(&solid.pose, solid.size))
+            .flatten()
+    };
+    let fence = chart::fence(map.0.iter().filter_map(barrier));
     let mut shapes: Vec<Shape> = map
         .0
         .iter()
+        // The fence is invisible in the world; the chart's edge shows it.
+        .filter(|solid| fence.is_none() || barrier(solid).is_none())
         .map(|solid| Shape::solid(solid.name, &solid.pose, solid.size))
         .collect();
     shapes.extend(
@@ -284,7 +295,22 @@ fn chart(map: &Range, res: impl Fn(Vec2) -> u32) -> Option<Grid> {
             .iter()
             .filter_map(|(name, pose)| Shape::tree(name, pose)),
     );
-    let (min, max) = chart::bounds(&shapes)?;
+    // A fenced map is ground up to its fence, outlined where it ends, even
+    // where only terrain lies (#869). Otherwise the ground solids bound it.
+    let (min, max) = match fence {
+        Some((min, max)) => {
+            let corners = vec![min, vec2(max.x, min.y), max, vec2(min.x, max.y)];
+            shapes.insert(
+                0,
+                Shape {
+                    layer: Layer::Ground,
+                    polygon: chart::hull(corners),
+                },
+            );
+            (min, max)
+        }
+        None => chart::bounds(&shapes)?,
+    };
     let (min, span) = chart::padded(min, max);
     let mut grid = Grid::new(min, span, res(span));
     grid.draw_shapes(&shapes);
@@ -1207,6 +1233,100 @@ mod tests {
             assert!(count(OUTLINE) > 0 && count(GROUND) > 0, "{level:?}");
             assert!(count(STRUCTURE) > 50, "{level:?} shows its structures");
         }
+    }
+
+    fn shipped(slug: &str) -> Range {
+        let bytes = std::fs::read(format!("assets/maps/{slug}.map.json")).unwrap();
+        serde_json::from_slice::<sim::maps::MapFile>(&bytes)
+            .unwrap()
+            .to_range(sim::maps::level_for_slug(slug))
+            .unwrap()
+    }
+
+    #[test]
+    fn every_shipped_chart_covers_where_players_start_and_ends_at_a_fence() {
+        for (slug, fenced) in [
+            ("range", None),
+            ("embassy", None),
+            ("castle", None),
+            ("oasis", Some(100.)),
+            ("temple", Some(75.)),
+            ("waldau", Some(75.)),
+        ] {
+            let map = shipped(slug);
+            let (_, _, min, span) = draw(&map, |_| 256).unwrap();
+            for spawn in map.5.spawns.iter().chain(&map.5.fallback_spawns) {
+                let at = Vec2::from_array(*spawn);
+                assert!(
+                    at.cmpge(min).all() && at.cmple(min + span).all(),
+                    "{slug}: spawn {at} off the chart {min}..{}",
+                    min + span
+                );
+            }
+            if let Some(half) = fenced {
+                // The square inside the invisible walls, plus the margin.
+                let pad = 2. * half * chart::PAD;
+                assert!(
+                    (min + half + pad).length() < 0.6 && (span - 2. * (half + pad)).length() < 1.2,
+                    "{slug}: chart {min} + {span} is not the fence"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn out_in_the_oasis_dunes_the_view_follows_the_player_to_the_fence() {
+        // Issue #869: 20 m east of the last building, the chart ended at
+        // the village, so the marker stuck to its edge and the view stopped.
+        let map = shipped("oasis");
+        let (size, pixels, min, span) = draw(&map, |_| 512).unwrap();
+        let side = BASE;
+        let drawn = Drawn {
+            key: None,
+            min,
+            span,
+            side,
+        };
+        let feet = vec2(74.75, -14.97);
+        let (at, _) = place(&drawn, feet.extend(0.99).xzy(), 0.);
+        assert!(
+            (min + at * span).distance(feet) < 0.01,
+            "the marker is where the player stands, not {}",
+            min + at * span
+        );
+        let on_view = |world: Vec2| chart_point(&drawn, world, side) + offset(&drawn, feet, side);
+        let you = on_view(feet);
+        let fence = on_view(vec2(100., feet.y));
+        assert!(
+            you.x < 0.9 * side && fence.x > you.x && fence.x <= side,
+            "the player at {you} and the fence at {fence} are both in view"
+        );
+        // Ten metres further east the view slides along until the fence
+        // reaches the panel's edge.
+        let further = offset(&drawn, feet + vec2(10., 0.), side) - offset(&drawn, feet, side);
+        assert!(further.x <= 0., "{further}");
+        let edge = offset(&drawn, vec2(99., feet.y), side);
+        assert!(
+            (chart_point(&drawn, vec2(100., 0.), side).x + edge.x - side).abs() < 0.05 * side,
+            "at the fence the panel ends near it"
+        );
+        // The fenced square is ground, outlined at the fence.
+        let texel = |world: Vec2| {
+            let cell = ((world - min) / span.max_element() * size.max_element() as f32).as_uvec2();
+            let i = ((cell.y * size.x + cell.x) * 4) as usize;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+        assert_eq!(texel(vec2(90., -40.)), GROUND, "open sand");
+        let row: Vec<_> = (0..1000)
+            .map(|i| texel(vec2(95. + i as f32 * 0.01, -40.)))
+            .collect();
+        let last = row.iter().rposition(|t| t[3] > 0).unwrap();
+        assert_eq!(row[last], OUTLINE, "the fence is outlined");
+        assert!(
+            (95. + last as f32 * 0.01 - 100.).abs() < 0.6,
+            "outline at {}",
+            95. + last as f32 * 0.01
+        );
     }
 
     fn enemy(feet: Vec3, speed: f32, shots: u32) -> Enemy {

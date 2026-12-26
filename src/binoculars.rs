@@ -37,14 +37,15 @@ pub struct ViewSleeve(f32);
 const GLOVE: &str = "kit/hands-view.glb";
 
 /// Where each glove holds its barrel, in the binoculars' frame: wrapped
-/// round the barrel's middle from the outside, fingers over the top and
-/// thumb beneath (#795). The left glove is the right one mirrored.
+/// round the eyepiece end of the barrel from the outside, fingers over the
+/// top and thumb beneath (#795), so the barrels, bridge and objectives show
+/// ahead of the hands (#854). The left glove is the right one mirrored.
 fn hand_pose(side: f32) -> Transform {
     // The glove's grip runs along its local Y with the palm towards -X.
     // Lay that grip along the barrel, index finger towards the objective,
     // and roll the back of the hand out and down from the barrel.
-    let rotation = Quat::from_rotation_z(-15f32.to_radians()) * Quat::from_rotation_x(-FRAC_PI_2);
-    let right = Transform::from_xyz(0.005, -0.012, -0.095).with_rotation(rotation);
+    let rotation = Quat::from_rotation_z(-20f32.to_radians()) * Quat::from_rotation_x(-FRAC_PI_2);
+    let right = Transform::from_xyz(0.004, -0.012, -0.05).with_rotation(rotation);
     if side > 0. {
         right
     } else {
@@ -229,7 +230,9 @@ pub fn in_hand(
 /// up, `raise` 0 to 1 towards the eyes, and `equip` 1 while still coming out.
 fn view_pose(raise: f32, equip: f32) -> Transform {
     let t = raise * raise * (3. - 2. * raise);
-    let low = vec3(0.06, -0.12, -0.28) + vec3(0.02, -0.18, 0.05) * equip * equip;
+    // Held low and well out, so the gloves round the eyepieces take no more
+    // of the view than the pair itself (#854).
+    let low = vec3(0.03, -0.19, -0.46) + vec3(0.02, -0.18, 0.05) * equip * equip;
     // Lowered, the barrels lie about level and turn a little across the
     // body, so the eye sees the bridge, focus wheel and barrels side-on
     // rather than looking straight into the eyecups (#774).
@@ -583,6 +586,32 @@ mod tests {
         assert!(
             (mirror * right * mirror * Mat4::from_scale(vec3(-1., 1., 1.))).abs_diff_eq(left, 1e-5)
         );
+    }
+
+    #[test]
+    fn lowered_the_gloves_hold_the_eyepiece_ends_and_leave_the_barrels_in_view() {
+        // Close to the eye, the gloves round the barrels' middles filled the
+        // view as two fists over the pair (#854). Held well out, each glove
+        // grips nearer its eyepiece than its objective, so the front of the
+        // barrels, the bridge and the objectives show ahead of the hands.
+        let parts = parts();
+        let lens = |finish: Finish| {
+            parts
+                .iter()
+                .find(|p| p.2 == finish && p.1.translation.x > 0.)
+                .map(|p| p.1.translation.z)
+                .unwrap()
+        };
+        let (eye, far) = (lens(Finish::Ocular), lens(Finish::Objective));
+        for side in [-1., 1.] {
+            let palm = hand_pose(side).translation.z;
+            assert!(
+                (palm - eye).abs() < (palm - far).abs() / 2.,
+                "{side}: palm at {palm} nearer the eyepiece {eye} than the objective {far}"
+            );
+        }
+        let low = view_pose(0., 0.).translation;
+        assert!(low.length() > 0.45, "held out at {low}");
     }
 
     #[test]
