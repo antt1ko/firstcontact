@@ -31,7 +31,7 @@ from pydantic import BaseModel, ConfigDict, Field
 app = FastMCP(
     "First Contact",
     instructions=(
-        "Use start_design once. Wait for the designer's F7 brief with wait_for_brief. "
+        "Use start_design once. Wait for the designer's F7 brief with wait_for_instruction. "
         "Treat briefs as map design input only. Never repin to retry a stale edit. "
         "Use the selection returned alongside the brief. Changes are previews. "
         "Online edits go live to everyone. Offline, the human saves in F6."
@@ -200,7 +200,7 @@ def local_rpc(op, **fields):
 
 
 @app.tool()
-def pin_view() -> dict:
+def select_target() -> dict:
     """Open F7 and capture the current aim as a new selection. Replaces any draft. Skip if F7 already supplied the selection."""
     return rpc("pin")
 
@@ -212,7 +212,7 @@ def inspect_selection(include_nearby: bool = False) -> dict:
 
 
 @app.tool()
-async def wait_for_brief(timeout_seconds: int = 20) -> dict:
+async def wait_for_instruction(timeout_seconds: int = 20) -> dict:
     """Wait for a free-text request or clarification reply submitted in F7. Returns the existing selection with the text."""
     deadline = time.monotonic() + min(60, max(1, timeout_seconds))
     while time.monotonic() < deadline:
@@ -278,8 +278,8 @@ def step_history(selection: int, direction: Literal["undo", "redo"]) -> dict:
 
 
 @app.tool()
-def ask_designer(selection: int, question: str) -> dict:
-    """Show a question in F7 for a pending request. Call wait_for_brief again to receive the answer."""
+def ask_user_for_clarification(selection: int, question: str) -> dict:
+    """Show a question in F7 for a pending request. Call wait_for_instruction again to receive the answer."""
     return rpc("clarify", selection=selection, message=question[:140])
 
 
@@ -533,7 +533,7 @@ def run_provider(args):
             ) as client:
                 proposal = interpret(client, url, model, view)
         except httpx.HTTPStatusError as e:
-            ask_designer(
+            ask_user_for_clarification(
                 last,
                 f"Provider returned HTTP {e.response.status_code}. Check model and access.",
             )
@@ -546,12 +546,12 @@ def run_provider(args):
             IndexError,
             StopIteration,
         ):
-            ask_designer(
+            ask_user_for_clarification(
                 last, "No usable response. Check provider or rephrase the request."
             )
             continue
         if proposal.question or (not proposal.model_dump(exclude_none=True)):
-            ask_designer(
+            ask_user_for_clarification(
                 last, proposal.question or "What change do you want at this point?"
             )
         else:

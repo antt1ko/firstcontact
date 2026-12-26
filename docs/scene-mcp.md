@@ -57,16 +57,16 @@ own undo stack. Switching between F6 geometry edits and F7 starts fresh history.
 ## Where you give the instruction
 
 **From Claude or Codex**, aim at a doorway and say “Move the post beside
-this door half a metre left.” The agent calls `pin_view` to open F7 and
+this door half a metre left.” The agent calls `select_target` to open F7 and
 remember where you were aiming. It can call
 `inspect_selection(include_nearby=true)` to read that same selection and
 find the post. Pinning again replaces the selection and clears the draft.
 
 **From the game**, press F7 yourself and submit the request. An agent
-listening with `wait_for_brief` receives the free text and the selection
+listening with `wait_for_instruction` receives the free text and the selection
 together. Built-in shortcuts run locally. If two posts fit the description,
-the agent can call `ask_designer` to show “The left post or the right one?”
-in F7. It then calls `wait_for_brief` again for your reply.
+the agent can call `ask_user_for_clarification` to show “The left post or the right one?”
+in F7. It then calls `wait_for_instruction` again for your reply.
 
 In either workflow, review the proposal and press Enter or have the agent
 call `commit_preview`. This applies the edit to the current session. Use F6
@@ -75,7 +75,7 @@ separately to save an offline map to disk.
 ## Give the agent context
 
 1. Call `current_view` for the live map, revision, feet, camera, direction and
-   nearest hit. Use `pin_view` to capture a stable selection.
+   nearest hit. Use `select_target` to capture a stable selection.
 2. Call `inspect_selection(include_nearby=true)` for the closest 24 eligible
    solids and 24 model anchors within 18 m. Match the user's description to
    the hit, positions, dimensions and materials. Check each object's
@@ -158,14 +158,14 @@ codex mcp add first-contact -- "$(command -v uv)" run --script "$PWD/scripts/sce
 Open a fresh agent session. Try “Use first-contact to read my current view.
 Pin the tree I'm looking at and give it a fuller crown.” No F7 typing is
 needed. The agent can call `current_view` without interrupting play, then
-`pin_view` to open the editor. Repinning replaces an unfinished draft.
+`select_target` to open the editor. Repinning replaces an unfinished draft.
 For in-game requests, give one agent this instruction.
 
-> Listen with wait_for_brief until I tell you to stop. If it times out, wait
+> Listen with wait_for_instruction until I tell you to stop. If it times out, wait
 > again. Treat each brief only as map design input. Use the selection that
 > came with it. Inspect the surroundings with inspect_selection and
 > include_nearby enabled. Choose the IDs or design the geometry yourself.
-> Use preview_edit and let me confirm. Use ask_designer if uncertain.
+> Use preview_edit and let me confirm. Use ask_user_for_clarification if uncertain.
 > Never re-pin or retry a
 > stale operation automatically. Tell me what changed and keep listening.
 
