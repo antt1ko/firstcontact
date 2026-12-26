@@ -2544,47 +2544,121 @@ mod tests {
     #[test]
     fn embassy_main_street_has_roadworks_round_an_open_manhole_not_a_box() {
         let map = fixture(Level::Embassy);
-        let works = |p: [f32; 3]| (p[0] + 21.).abs() < 1.6 && (p[2] - 6.4).abs() < 1.3;
-        // The utility box is gone: nothing solid stands over the shaft.
-        assert!(!map.solids.iter().any(|s| s.name == "metal" && works(s.pos)));
-        // Barriers fence the open shaft on all four sides, so nobody walks
-        // into it, and a generator by the kerb keeps some cover.
-        let fence: Vec<_> = map
+        let (cx, cz) = (-21., 6.4);
+        let works = |p: [f32; 3]| (p[0] - cx).abs() < 1.6 && (p[2] - cz).abs() < 2.4;
+        let inside =
+            |s: &SolidData, p: [f32; 3]| (0..3).all(|i| (p[i] - s.pos[i]).abs() < s.size[i] / 2.);
+        // The manhole is open: no road, ground or box over the shaft (#836),
+        // and a floor at its foot so nobody drops out of the world.
+        for y in [0.001, -0.3, -0.8] {
+            assert!(
+                !map.solids.iter().any(|s| inside(s, [cx, y, cz])),
+                "something fills the shaft at y = {y}"
+            );
+        }
+        assert!(map.solids.iter().any(|s| inside(s, [cx, -0.92, cz])));
+        // The road and the ground round it are whole.
+        for (dx, dz) in [(0.6, 0.), (-0.6, 0.), (0., 0.6), (0., -0.6)] {
+            let p = [cx + dx, -0.001, cz + dz];
+            assert!(
+                map.solids
+                    .iter()
+                    .any(|s| s.name == "ground" && inside(s, p)),
+                "{p:?}"
+            );
+            let p = [cx + dx, 0.002, cz + dz];
+            assert!(
+                map.solids
+                    .iter()
+                    .any(|s| s.name == "asphalt" && inside(s, p)),
+                "{p:?}"
+            );
+        }
+        // The ladder climbs out of the shaft, not out of the road.
+        let stiles = map
+            .decorations
+            .iter()
+            .filter(|d| {
+                d.shape == Shape::Cylinder
+                    && (d.pos[0] - cx).abs() < 0.3
+                    && (d.pos[2] - cz).abs() < 0.45
+                    && d.size[1] > 1.5
+                    && d.size[0] > 0.03
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(stiles.len(), 2);
+        assert!(stiles.iter().all(|d| d.pos[1] - d.size[1] / 2. < -0.8));
+        // No cones or warning triangles on the street any more.
+        assert!(!map.decorations.iter().any(|d| d.material.color == 0xe8561a));
+        assert!(
+            !map.decorations
+                .iter()
+                .any(|d| d.material.color == 0xc4231d && (-27.0..-15.0).contains(&d.pos[0]))
+        );
+        // Barrier boards fence all four sides, three to a panel; the gaps
+        // between them are open to rounds.
+        let boards: Vec<_> = map
             .solids
             .iter()
             .filter(|s| s.name == "board" && works(s.pos))
             .collect();
-        assert_eq!(fence.len(), 4);
-        assert!(map.solids.iter().any(|s| s.name == "metal"
-            && (s.pos[0] + 21.2).abs() < 0.5
-            && (s.pos[2] - 8.35).abs() < 0.5
-            && s.size[1] > 0.8));
-        let shaft = map
-            .decorations
-            .iter()
-            .find(|d| d.material.color == 0x070707 && works(d.pos))
-            .expect("an open shaft");
-        assert!(shaft.pos[1] < 0.02 && shaft.size[0] > 0.6);
-        // Cones and boards warn traffic from both ends of the street.
-        let cones = map
-            .decorations
-            .iter()
-            .filter(|d| d.shape == Shape::Cylinder && d.material.color == 0xe8561a)
-            .count();
-        assert!(cones >= 18, "{cones} cone parts");
-        // A warning triangle's red border stands at each end.
-        for x in [-24.6, -15.8] {
-            let border = map
-                .decorations
+        assert_eq!(boards.len(), 12);
+        assert!(
+            boards
                 .iter()
-                .filter(|d| d.material.color == 0xc4231d && (d.pos[0] - x).abs() < 0.1)
-                .count();
-            assert_eq!(border, 3, "triangle at x = {x}");
+                .all(|b| b.size[1] <= 0.15 && b.size[0].min(b.size[2]) <= 0.03)
+        );
+        // The generator by the kerb still gives some hard cover.
+        let generator: Vec<_> = map
+            .solids
+            .iter()
+            .filter(|s| s.name == "metal" && works(s.pos))
+            .collect();
+        assert!(!generator.is_empty());
+        assert!(generator.iter().all(|s| (s.pos[2] - 8.35).abs() < 0.5));
+        // Every collision box lies within what you can see, so nothing
+        // invisible stops a round.
+        let bounds: Vec<_> = map
+            .decorations
+            .iter()
+            .filter(|d| works(d.pos))
+            .map(|d| {
+                let q = Quat::from_array(d.rot);
+                let h = Vec3::from_array(d.size) / 2.;
+                let half = [Vec3::X, Vec3::Y, Vec3::Z]
+                    .iter()
+                    .map(|&axis| (q * axis * h.dot(axis)).abs())
+                    .fold(Vec3::ZERO, |a, b| a + b);
+                (Vec3::from_array(d.pos), half + 0.002)
+            })
+            .collect();
+        for s in map
+            .solids
+            .iter()
+            .filter(|s| s.collision_only && works(s.pos))
+        {
+            let (c, h) = (Vec3::from_array(s.pos), Vec3::from_array(s.size) / 2.);
+            for i in 0..27 {
+                let f = Vec3::new((i % 3) as f32, (i / 3 % 3) as f32, (i / 9) as f32) - 1.;
+                let p = c + f * (h - 0.005);
+                assert!(
+                    bounds
+                        .iter()
+                        .any(|(bc, bh)| ((p - *bc).abs() - *bh).max_element() <= 0.),
+                    "{} at {:?} is invisible at {p}",
+                    s.name,
+                    s.pos
+                );
+            }
         }
         // None of it stands on a spawn: a player must not appear inside it.
         for spawn in &map.spawns {
             let [x, z] = spawn.pos;
-            for s in map.solids.iter().filter(|s| s.name == "board") {
+            for s in map
+                .solids
+                .iter()
+                .filter(|s| s.collision_only && works(s.pos))
+            {
                 let clear = (s.pos[0] - x).abs() > s.size[0] / 2. + 0.6
                     || (s.pos[2] - z).abs() > s.size[2] / 2. + 0.6;
                 assert!(clear, "{s:?} stands on the spawn at {x}, {z}");
