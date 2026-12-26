@@ -54,6 +54,24 @@ pins. A new accepted change drops the redo branch. The history lasts for
 the editing session. Saving stores the map, never the undo stack. F6 has its
 own undo stack. Switching between F6 geometry edits and F7 starts fresh history.
 
+## Where you give the instruction
+
+**From Claude or Codex**, aim at a doorway and say “Move the post beside
+this door half a metre left.” The agent calls `pin_view` to open F7 and
+remember where you were aiming. It can call
+`inspect_selection(include_nearby=true)` to read that same selection and
+find the post. Pinning again replaces the selection and clears the draft.
+
+**From the game**, press F7 yourself and submit the request. An agent
+listening with `wait_for_brief` receives the free text and the selection
+together. Built-in shortcuts run locally. If two posts fit the description,
+the agent can call `ask_designer` to show “The left post or the right one?”
+in F7. It then calls `wait_for_brief` again for your reply.
+
+In either workflow, review the proposal and press Enter or have the agent
+call `commit_preview`. This applies the edit to the current session. Use F6
+separately to save an offline map to disk.
+
 ## Give the agent context
 
 1. Call `current_view` for the live map, revision, feet, camera, direction and
@@ -67,7 +85,7 @@ own undo stack. Switching between F6 geometry edits and F7 starts fresh history.
    for the pinned wall, `planting` for vegetation or `details` for decorative
    shapes. Creations and transforms show a wire outline. Other MCP edits
    are staged as data until confirmed.
-4. Review the proposal. Use `confirm_preview` with the returned selection
+4. Review the proposal. Use `commit_preview` with the returned selection
    or press Enter in F7. Esc cancels. Always use the newest selection and
    refresh IDs after changes.
 5. Read `timeline.steps` and `timeline.cursor` from `inspect_selection`.
@@ -119,7 +137,7 @@ nearby limit uses the closest point on the box, so large floors qualify
 even when their centers are far away.
 
 This stages the tile locally. Review the source image before confirming in
-F7 or calling `confirm_preview`. The bridge center-crops and re-encodes
+F7 or calling `commit_preview`. The bridge center-crops and re-encodes
 the image as a JPEG up to 512 × 512 pixels and 21 KB. Only that tile goes
 into the map. It repeats every two metres across the selected solid and
 keeps its existing collision material. Choosing a stock material removes

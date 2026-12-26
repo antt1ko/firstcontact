@@ -201,19 +201,19 @@ def local_rpc(op, **fields):
 
 @app.tool()
 def pin_view() -> dict:
-    """Open F7 at the current crosshair. Replaces the previous pin and draft."""
+    """Open F7 and capture the current aim as a new selection. Replaces any draft. Skip if F7 already supplied the selection."""
     return rpc("pin")
 
 
 @app.tool()
 def inspect_selection(include_nearby: bool = False) -> dict:
-    """Read pinned pose, brief and timeline. Set include_nearby for up to 24 solids and 24 GLB anchors within 18 m. Pick movable solid indices from this selection only."""
+    """Read the existing F7 selection, request and history without changing the target. Set include_nearby for up to 24 solids and 24 GLB anchors within 18 m. Pick movable solid indices from this selection only."""
     return rpc("nearby" if include_nearby else "inspect")
 
 
 @app.tool()
 async def wait_for_brief(timeout_seconds: int = 20) -> dict:
-    """Wait for a free-text request typed in F7. Does not move the selection."""
+    """Wait for a free-text request or clarification reply submitted in F7. Returns the existing selection with the text."""
     deadline = time.monotonic() + min(60, max(1, timeout_seconds))
     while time.monotonic() < deadline:
         view = await asyncio.to_thread(rpc, "inspect")
@@ -225,7 +225,7 @@ async def wait_for_brief(timeout_seconds: int = 20) -> dict:
 
 @app.tool()
 def set_new_texture(selection: int, filename: str, index: int | None = None) -> dict:
-    """Stage a PNG or JPEG from ~/FirstContactTextures on the pinned solid or a nearby texturable index from inspect_selection. Apply using confirm_preview with the returned selection."""
+    """Stage a PNG or JPEG from ~/FirstContactTextures on the pinned solid or a nearby texturable index from inspect_selection. Apply using commit_preview with the returned selection."""
     if index is not None and not 0 <= index < 2**32:
         return {"error": "Use a solid index from inspect_selection"}
     from PIL import Image, ImageOps
@@ -264,8 +264,8 @@ def set_new_texture(selection: int, filename: str, index: int | None = None) -> 
 
 
 @app.tool()
-def confirm_preview(selection: int) -> dict:
-    """Apply the pending edit. Online this immediately shares the change with everyone."""
+def commit_preview(selection: int) -> dict:
+    """Apply the pending edit to the current session. Online this shares the change with everyone. Offline use F6 separately to save to disk."""
     return rpc("confirm", selection=selection)
 
 
@@ -279,7 +279,7 @@ def step_history(selection: int, direction: Literal["undo", "redo"]) -> dict:
 
 @app.tool()
 def ask_designer(selection: int, question: str) -> dict:
-    """Show one short clarification in F7 instead of guessing at an ambiguous brief."""
+    """Show a question in F7 for a pending request. Call wait_for_brief again to receive the answer."""
     return rpc("clarify", selection=selection, message=question[:140])
 
 
@@ -376,7 +376,7 @@ class Details(Edit):
 def preview_edit(
     selection: int, edit: Create | Transform | Surface | Planting | Details
 ) -> dict:
-    """Stage one reversible edit. Inspect nearby first. Create collision boxes at world XYZ centers in metres (Y up). Transform distinct movable solid indices together about their mean center. Translation is world XYZ or camera-relative [right,up,forward], limited to 12 m. Keep centers within 18 m. Surface changes the pinned wall. Planting and decorative details use the pinned hit, offsets in world axes. Use confirm_preview with the returned selection."""
+    """Stage one reversible edit. Inspect nearby first. Create collision boxes at world XYZ centers in metres (Y up). Transform distinct movable solid indices together about their mean center. Translation is world XYZ or camera-relative [right,up,forward], limited to 12 m. Keep centers within 18 m. Surface changes the pinned wall. Planting and decorative details use the pinned hit, offsets in world axes. Use commit_preview with the returned selection."""
     if isinstance(edit, (Create, Transform)):
         patch = {"action": edit.model_dump()}
     else:
