@@ -41,7 +41,7 @@ rotations (quaternion XYZW), colours and textures. A solid ID, a decoration ID
 and a model anchor are different things. Recheck IDs after every change.
 
 Choose an operation by what should change:
-- For walkable or blocking geometry use create with up to 32 solid boxes in
+- For walkable or blocking geometry use create with solid boxes in
   world coordinates. Make openings from separate jambs and a lintel. For a
   rooftop shelter on a horizontal roof at height H, put four 0.12 m square
   posts at footprint corners, centres at H+1.1, height 2.2. Span them with a
@@ -68,7 +68,22 @@ ask whether a simplified version is acceptable. Part count is a budget, never
 a quality score. Do not pad the count with repeated ornaments or hidden parts.
 For a complex new prop, design the silhouette, structural joints and finishing
 details before emitting parts. Unless asked for a sketch, aim for a finished
-model with 24–48 purposeful parts for complex subjects. Use realistic materials
+model with as many purposeful parts as the subject needs. Choose the level of detail
+from viewing distance, scale and reference quality. Read remaining_solids and
+remaining_decorations in vicinity. These are shared map capacities, not targets.
+Use collision only for playable surfaces and blocking forms. Use visual parts
+for fine work. Do not simplify a large subject to a small prop budget. Default to close-up
+game quality even for short requests. Spend roughly half the budget shaping
+the main forms and their transitions, a third on functional secondary forms
+and the rest on visible fine detail. Break up broad flat planes with inset
+panels, seams or layered edges appropriate to the subject. Follow contours
+with overlapping tapered forms. Vary surface finish and tone by material.
+For a creature, build a skull and muzzle in separate planes, paired lids
+and pupils, nostrils, teeth, knuckles and claws. Give wings jointed fingers,
+a shaped trailing edge and distinct membrane panels rather than one triangle.
+Check the silhouette without color. If it reads as stacked primitives,
+redesign the largest weak form before adding ornament. Keep simple edits
+and deliberately stylized requests faithful to the brief. Use realistic materials
 and a restrained palette. Avoid toy-like blobs, floating parts and flat discs.
 Shape a creature with tapered connected segments, bent limbs, articulated
 feet, a jaw, brow and inset eyes. Build wings from angled triangular membranes
@@ -153,7 +168,7 @@ class Bridge(socketserver.StreamRequestHandler):
     def handle(self):
         self.connection.settimeout(4)
         try:
-            request = json.loads(self.rfile.readline(32769))
+            request = json.loads(self.rfile.readline(524289))
             if not secrets.compare_digest(request.pop("token"), self.server.token):
                 return
             op = request.pop("op")
@@ -207,7 +222,7 @@ def rpc(op, **fields):
             ).encode()
             + b"\n"
         )
-        if len(data) > 32768:
+        if len(data) > 524288:
             return {"error": "Split this request into smaller edits"}
         with socket.create_connection(
             ("127.0.0.1", session["port"]), timeout=35
@@ -233,7 +248,7 @@ def local_rpc(op, **fields):
         request, reply = directory / "request", directory / "reply"
         tmp = directory / "request.tmp"
         data = json.dumps(dict(id=nonce, op=op, **fields), allow_nan=False).encode()
-        if len(data) > 32768:
+        if len(data) > 524288:
             return {"error": "Split this request into smaller edits"}
         tmp.write_bytes(data)
         tmp.replace(request)
@@ -390,7 +405,13 @@ class Edit(BaseModel):
 Material = Literal["wood", "brick", "concrete", "metal", "stone"]
 
 
+class ArrayPattern(Edit):
+    count: int = Field(ge=2, le=8192)
+    delta: list[float] = Field(min_length=3, max_length=3)
+
+
 class Block(Edit):
+    repeat: ArrayPattern | None = None
     center: list[float] = Field(min_length=3, max_length=3)
     size: list[float] = Field(min_length=3, max_length=3)
     material: Material
@@ -399,12 +420,12 @@ class Block(Edit):
 
 class Create(Edit):
     kind: Literal["create"]
-    boxes: list[Block] = Field(min_length=1, max_length=32)
+    boxes: list[Block] = Field(min_length=1, max_length=8192)
 
 
 class Transform(Edit):
     kind: Literal["transform"]
-    indices: list[int] = Field(min_length=1, max_length=32)
+    indices: list[int] = Field(min_length=1, max_length=8192)
     translation: list[float] = Field(
         default_factory=lambda: [0.0, 0.0, 0.0], min_length=3, max_length=3
     )
@@ -443,7 +464,7 @@ class Modify(Edit):
 
 class Details(Edit):
     kind: Literal["details"]
-    parts: list[Part] = Field(min_length=1, max_length=64)
+    parts: list[Part] = Field(min_length=1, max_length=13312)
 
 
 @app.tool()
@@ -452,7 +473,7 @@ def preview_edit(
 ) -> dict:
     """Stage one reversible edit. Use modify with vicinity.decorations indices to reshape, resize, texture or tint details. flat_face cuts a curved primitive through its centre and caps the named local side. For weathering on fixed geometry, use details with align_surface=true, thin Z depth, texture and opacity. Inspect nearby first. Create collision boxes at world XYZ centers in metres (Y up). Transform distinct movable solid indices together about their mean center. Translation is world XYZ or camera-relative [right,up,forward], limited to 12 m. Keep centers within 18 m. Surface changes the pinned wall. Planting and decorative details use the pinned hit, offsets in world axes. Use commit_preview with the returned selection."""
     if isinstance(edit, (Create, Transform)):
-        patch = {"action": edit.model_dump()}
+        patch = {"action": edit.model_dump(exclude_none=True)}
     else:
         patch = edit.model_dump(exclude={"kind"}, exclude_none=True)
     if not patch:
@@ -464,7 +485,7 @@ class Proposal(BaseModel):
     decorations: list[Appearance] | None = Field(default=None, min_length=1, max_length=48)
     action: Create | Transform | None = None
     plant: Plant | None = None
-    parts: list[Part] | None = Field(default=None, min_length=1, max_length=64)
+    parts: list[Part] | None = Field(default=None, min_length=1, max_length=13312)
     model_config = ConfigDict(extra="forbid", strict=True)
     material: Literal["wood", "brick", "stone", "metal", "concrete"] | None = None
     height_m: float | None = Field(default=None, ge=0.25, le=12, allow_inf_nan=False)
@@ -475,7 +496,8 @@ RULES = DESIGN_GUIDE + """You interpret a map designer's request at the pinned p
 Use conversation for prior turns. Interpret brief as the newest message. Only use IDs, coordinates and dimensions from the current view. Never repeat an earlier edit unless requested.
 When asked to choose or given an open design request, exercise creative judgment and build something proportionate to the available space. For example, 'add a structure here' on a gravel roof can be a small utility shelter with posts and a canopy. Do not ask for a style or object if the designer leaves it to you. Clarify only consequential ambiguities.
 Design arbitrary solid groups using {"action":{"kind":"create","boxes":[{"center":[1,1,1],"size":[2,2,2],"material":"brick","yaw_deg":0}]}}.
-Use 1–32 boxes with absolute XYZ centers within 18 m, sizes 0.01–12 m. Y up. Derive the design from the requested object and surroundings.
+For architecture the prop budget does not apply. Design by sections in one create action. Build a usable shell, door and window openings, floors, roof, structural supports, recessed frames, sills, eaves, trim and material transitions. Spend hundreds of parts where justified. Preserve human scale and clear routes. For repeated elements add "repeat":{"count":12,"delta":[0.3,0,0]} to a box. Count includes the original. Delta is world XYZ spacing in metres. Use for rafters, shutters, railings, siding and bays. Avoid invisible or overlapping duplicates.
+Use boxes within remaining_solids after expansion with absolute XYZ centers within 18 m, sizes 0.01–12 m. Y up. Derive the design from the requested object and surroundings.
 To change geometry select movable indices from vicinity. For example {"action":{"kind":"transform","indices":[2,5],"translation":[-0.5,0,0],"camera_relative":true,"yaw_deg":0,"scale":1}}.
 Use camera-relative right, up, forward or world XYZ. Include all relevant parts. Never invent IDs. Ask only if the intended target is unclear.
 On a trunk use plant set to leaves, lower_branches or wide_branches. On ground, lawn or bank use plant set to
@@ -489,7 +511,7 @@ For a flat side on a curved detail use flat_face (positive_x, negative_x, positi
 Material edits support texture and opacity (0 to 1). Do not duplicate objects or fake structural changes.
 For visual damage, dirt, scorch marks or weathering on ANY pinned surface including fixed models, use parts with align_surface=true. Layer irregular thin tinted shapes with texture and partial opacity. Offset in world axes along the surface, Z size is thickness and yaw_deg rotates within the surface. The game places them just outside the hit plane. Example {"parts":[{"shape":"sphere","offset":[0,0,0],"size":[0.23,0.17,0.004],"color":2827552,"align_surface":true,"opacity":0.55,"texture":"concrete"}]}. Stay within the face. Do not claim collision or the underlying GLB changed.
 For new visual props use {"parts":[{"shape":"box","offset":[0,0.5,0],"size":[1,1,1],"color":8355711,"texture":"wood","yaw_deg":0}]}.
-Keep to 48 parts to leave headroom. There is a hard limit of 64. Use shape box, cylinder, rounded_cylinder, sphere, cone or wedge. The cone points along local +Y. A wedge is a right triangle in XY with corners (-X,-Y),(+X,-Y),(-X,+Y) extruded along Z. Size is full XYZ dimensions. Use yaw_deg (Y), pitch_deg (X), roll_deg (Z) in local YXZ order. Surface-aligned parts use yaw_deg only. Offsets are centres in world axes
+Stay within remaining_decorations. Omit unused fields. Use shape box, cylinder, rounded_cylinder, sphere, cone or wedge. The cone points along local +Y. A wedge is a right triangle in XY with corners (-X,-Y),(+X,-Y),(-X,+Y) extruded along Z. Size is full XYZ dimensions. Use yaw_deg (Y), pitch_deg (X), roll_deg (Z) in local YXZ order. Surface-aligned parts use yaw_deg only. Offsets are centres in world axes
 relative to pose.hit.point, metres, Y up. RGB integer, optional texture wood, brick, planks,
 concrete, sandstone, plaster, paving or marble. Props have no collision.
 For an editable wall (solid present):

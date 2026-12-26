@@ -488,8 +488,10 @@ impl EditorSession {
                 }
             }
         } else {
-            if edit.parts.len() > 64 {
-                return Err("At most 64 parts per preview".into());
+            let remaining =
+                crate::sim::maps::MAX_DECORATIONS.saturating_sub(self.file.decorations.len());
+            if edit.parts.len() > remaining {
+                return Err(format!("Only {remaining} decoration slots available."));
             }
             for d in edit.parts {
                 let offset = Vec3::from_array(d.offset);
@@ -1127,7 +1129,8 @@ impl Live {
         ){return Err("That would block a player.".into())}
         let data = serde_json::to_vec(&change).map_err(|e| e.to_string())?;
         let layout = serde_json::to_vec(&s.file).map_err(|e| e.to_string())?;
-        if data.len() > 30000 || layout.len() > super::map_join::MAX_BYTES {
+        if (self.owner.is_some() && data.len() > 30000) || layout.len() > super::map_join::MAX_BYTES
+        {
             return Err("Edit exceeds map transfer limit".into());
         }
         use sha2::Digest;

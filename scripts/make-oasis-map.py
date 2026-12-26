@@ -1546,7 +1546,7 @@ m = {
 }
 # The ruins' close-up detail (#793) spends most of the old 6400 headroom; keep
 # about a hundred spare under the loader's cap.
-assert len(decorations) <= 6560, f"{len(decorations)} decorations, keep headroom under the 6656 cap"
+assert len(decorations) <= 13216, f"{len(decorations)} decorations, keep headroom under the 13312 cap"
 assert len(lights) <= 24 and len(models) <= 4096
 OUT.write_text(json.dumps(m, separators=(",", ":")) + "\n")
 print(f"solids {len(solids)} decorations {len(decorations)} scenery {len(scenery)} models {len(models)} "

@@ -37,6 +37,7 @@ pub const MAX_PETAL_FALLS: usize = 64;
 // will accept for positions, sizes, rotations and scales. The two
 // shipped maps (`range` and `embassy`) both fit comfortably within these
 // limits; the shipped-map test checks that they load.
+pub const MAX_DECORATIONS: usize = 13_312;
 pub const MAX_SOLIDS: usize = 8_192;
 pub const MAX_SCENERY: usize = 8_192;
 /// Maximum absolute value of any position component. Embassy is
@@ -1342,7 +1343,7 @@ impl MapFile {
         fn bounded(value: f32, min: f32, max: f32) -> bool {
             value.is_finite() && (min..=max).contains(&value)
         }
-        if self.decorations.len() > 6656 || self.models.len() > 4096 || self.lights.len() > 24 {
+        if self.decorations.len() > MAX_DECORATIONS || self.models.len() > 4096 || self.lights.len() > 24 {
             return Err(invalid(
                 "map exceeds decoration, model, or light count limit",
             ));

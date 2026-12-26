@@ -2272,7 +2272,7 @@ m = {
     "fountains": fountains,
     "signs": signs,
 }
-assert len(decorations) <= 6656, len(decorations)
+assert len(decorations) <= 13312, len(decorations)
 assert len(lights) <= 24, len(lights)
 OUT.write_text(json.dumps(m, separators=(",", ":")) + "\n")
 print(f"solids {len(solids)} decorations {len(decorations)} scenery {len(scenery)} models {len(models)} "

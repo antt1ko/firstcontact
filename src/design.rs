@@ -230,7 +230,7 @@ impl Studio {
         }
         self.poll = Instant::now();
         let path = dir.join("request");
-        if fs::metadata(&path).ok()?.len() > 32768 {
+        if fs::metadata(&path).ok()?.len() > 524288 {
             return None;
         }
         let data = fs::read(&path).ok()?;
@@ -484,7 +484,7 @@ fn nearby(file: &crate::sim::maps::MapFile, eye: Vec3, pin: Option<Vec3>) -> Val
             .map(|(_, v)| v)
             .collect::<Vec<_>>()
     };
-    json!({"decorations":decorations,"radius_m":18,"objects":nearest(objects),"models":nearest(models),"visual_scene":file.visual_scene})
+    json!({"remaining_solids":crate::sim::maps::MAX_SOLIDS.saturating_sub(file.solids.len()),"remaining_decorations":crate::sim::maps::MAX_DECORATIONS.saturating_sub(file.decorations.len()),"decorations":decorations,"radius_m":18,"objects":nearest(objects),"models":nearest(models),"visual_scene":file.visual_scene})
 }
 
 #[derive(Component)]
@@ -1566,6 +1566,27 @@ mod tests {
     }
 
     #[test]
+    fn repeated_solids_expand_in_one_edit_and_validate_every_copy() {
+        let level = Level::Range;
+        let s = EditorSession::open(level, crate::sim::maps::path(level)).unwrap();
+        let map = s.file.to_range(level).unwrap();
+        let plan = |count, delta: f32| {
+            let action: Action = serde_json::from_value(json!({"kind":"create","boxes":[{
+                "center":[-5,1,-3],"size":[0.02,1,0.02],"material":"wood",
+                "repeat":{"count":count,"delta":[delta,0,0]}
+            }]}))
+            .unwrap();
+            s.plan(&map, Vec3::ZERO, Vec3::NEG_Z, &action, None)
+        };
+        let row = plan(200, 0.05).unwrap();
+        assert_eq!(row.parts.len(), 200);
+        assert!((row.parts[199].pos[0] - 4.95).abs() < 0.001);
+        assert!(plan(200, 0.5).is_err());
+        assert_eq!(plan(1200, 0.012).unwrap().parts.len(), 1200);
+        assert!(plan(crate::sim::maps::MAX_SOLIDS + 1, 0.012).is_err());
+    }
+
+    #[test]
     fn vicinity_edits_are_atomic_and_a_new_branch_discards_redo() {
         let level = Level::Range;
         let mut s = EditorSession::open(level, crate::sim::maps::path(level)).unwrap();
@@ -1692,8 +1713,13 @@ mod tests {
         let angled = json!({"shape":"cone","size":[0.08,0.3,0.08],"offset":[0.,0.4,0.],"color":123,"roll_deg":90});
         let group =
             |n| serde_json::from_value::<Patch>(json!({"parts":vec![angled.clone();n]})).unwrap();
-        assert!(s.paint(ground, group(65), &map).is_err());
-        s.paint(ground, group(64), &map).unwrap();
+        assert!(
+            s.paint(ground, group(crate::sim::maps::MAX_DECORATIONS + 1), &map)
+                .is_err()
+        );
+        let remaining = crate::sim::maps::MAX_DECORATIONS - s.file.decorations.len();
+        s.paint(ground, group(remaining), &map).unwrap();
+        assert_eq!(s.file.decorations.len(), 13_312);
         let tip = Quat::from_array(s.file.decorations.last().unwrap().rot) * Vec3::Y;
         assert!(tip.distance(Vec3::NEG_X) < 1e-5);
         s.undo().unwrap();

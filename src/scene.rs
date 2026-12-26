@@ -2934,6 +2934,7 @@ fn spawn_details(
 
     let cube = meshes.add(Cuboid::default());
     let cylinder = meshes.add(Cylinder::new(0.5, 1.0));
+    let smooth = meshes.add(Sphere::new(0.5).mesh().uv(32, 20));
     let sphere = meshes.add(Sphere::new(0.5).mesh().uv(14, 10));
     let mut cone = None;
     let mut wedge = None;
@@ -3144,6 +3145,7 @@ fn spawn_details(
             Shape::Sphere if dune => ridge
                 .get_or_insert_with(|| meshes.add(dune_crest()))
                 .clone(),
+            Shape::Sphere if Vec3::from_array(prop.size).max_element() >= 0.25 => smooth.clone(),
             Shape::Sphere => sphere.clone(),
             Shape::Culm => culm.as_ref().expect("culm meshes").0.clone(),
         };
@@ -3176,6 +3178,9 @@ fn spawn_details(
                 Some((near, far, size.x.max(size.z)))
             }
             Shape::Sphere if dune => None,
+            Shape::Sphere if size.max_element() >= 0.25 => {
+                Some((smooth.clone(), far_sphere.clone(), size.max_element()))
+            }
             Shape::Sphere => Some((sphere.clone(), far_sphere.clone(), size.max_element())),
             Shape::Box
             | Shape::Cone

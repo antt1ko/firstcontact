@@ -133,8 +133,12 @@ and forward. Positive yaw rotates around Y. Uniform scale and yaw use the
 mean of all selected centers as the pivot. Use the complete `indices` list
 for a grouped object or choose individual `index` values.
 
-To create solid geometry, supply up to 32 boxes with absolute centers within
-18 m. Dimensions are 0.01–12 m. This example creates a low timber beam.
+To create solid geometry, supply boxes with absolute centers within
+18 m. Dimensions are 0.01–12 m. An optional `"repeat":{"count":12,"delta":[0.3,0,0]}` on a box
+places twelve copies including the original, spaced 30 cm along world X.
+The limit counts expanded solids. Multiplayer still limits each transfer to
+30,000 bytes. Split large online designs into smaller edits.
+This example creates a low timber beam.
 
 ```json
 {"selection": 123, "edit": {"kind": "create", "boxes": [{"center": [2, 0.2, -3], "size": [3, 0.4, 0.3], "material": "wood"}]}}
@@ -163,7 +167,9 @@ or `negative_z`. The named local half is removed. Set `shape` to `sphere`
 in the same request to start from a box. A material can take a bundled
 `texture` and an `opacity` between 0 and 1.
 
-For a complex prop, group up to 64 parts in one undoable edit. Cones point
+Choose complexity based on the design. Read `vicinity.remaining_solids` and
+`vicinity.remaining_decorations` before allocating parts. Local requests fit
+within 512 KiB. Group related parts into one undoable edit. Cones point
 along local +Y. A wedge has a right triangular face in XY and depth along Z.
 Use `yaw_deg`, `pitch_deg` and `roll_deg` for local YXZ rotations. Surface-aligned
 parts use yaw alone. Ask for the subject, scale, pose and defining features.
