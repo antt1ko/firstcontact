@@ -2542,6 +2542,57 @@ mod tests {
     }
 
     #[test]
+    fn embassy_main_street_has_roadworks_round_an_open_manhole_not_a_box() {
+        let map = fixture(Level::Embassy);
+        let works = |p: [f32; 3]| (p[0] + 21.).abs() < 1.6 && (p[2] - 6.4).abs() < 1.3;
+        // The utility box is gone: nothing solid stands over the shaft.
+        assert!(!map.solids.iter().any(|s| s.name == "metal" && works(s.pos)));
+        // Barriers fence the open shaft on all four sides, so nobody walks
+        // into it, and a generator by the kerb keeps some cover.
+        let fence: Vec<_> = map
+            .solids
+            .iter()
+            .filter(|s| s.name == "board" && works(s.pos))
+            .collect();
+        assert_eq!(fence.len(), 4);
+        assert!(map.solids.iter().any(|s| s.name == "metal"
+            && (s.pos[0] + 21.2).abs() < 0.5
+            && (s.pos[2] - 8.35).abs() < 0.5
+            && s.size[1] > 0.8));
+        let shaft = map
+            .decorations
+            .iter()
+            .find(|d| d.material.color == 0x070707 && works(d.pos))
+            .expect("an open shaft");
+        assert!(shaft.pos[1] < 0.02 && shaft.size[0] > 0.6);
+        // Cones and boards warn traffic from both ends of the street.
+        let cones = map
+            .decorations
+            .iter()
+            .filter(|d| d.shape == Shape::Cylinder && d.material.color == 0xe8561a)
+            .count();
+        assert!(cones >= 18, "{cones} cone parts");
+        // A warning triangle's red border stands at each end.
+        for x in [-24.6, -15.8] {
+            let border = map
+                .decorations
+                .iter()
+                .filter(|d| d.material.color == 0xc4231d && (d.pos[0] - x).abs() < 0.1)
+                .count();
+            assert_eq!(border, 3, "triangle at x = {x}");
+        }
+        // None of it stands on a spawn: a player must not appear inside it.
+        for spawn in &map.spawns {
+            let [x, z] = spawn.pos;
+            for s in map.solids.iter().filter(|s| s.name == "board") {
+                let clear = (s.pos[0] - x).abs() > s.size[0] / 2. + 0.6
+                    || (s.pos[2] - z).abs() > s.size[2] / 2. + 0.6;
+                assert!(clear, "{s:?} stands on the spawn at {x}, {z}");
+            }
+        }
+    }
+
+    #[test]
     fn embassy_warehouse_is_a_whisky_bond_with_casks_at_its_gate() {
         let map = fixture(Level::Embassy);
         let near =
