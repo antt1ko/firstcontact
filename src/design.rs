@@ -451,6 +451,40 @@ fn nearby(file: &crate::sim::maps::MapFile, eye: Vec3, pin: Option<Vec3>) -> Val
 pub(in super::super) struct Dock;
 #[derive(Component)]
 pub(in super::super) struct Label(u8);
+#[derive(Component)]
+pub(in super::super) struct AgentSpinner;
+
+// F7 reads the physical keyboard first. Other systems (including the kit menu,
+// lobby and remapped bindings) see no keys until the next input frame.
+#[derive(Resource, Default)]
+pub(in super::super) struct CapturedKeys(Option<ButtonInput<KeyCode>>);
+
+pub(in super::super) fn capture_keyboard(
+    editor: Res<LevelEditor>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut captured: ResMut<CapturedKeys>,
+    mut was_designing: Local<bool>,
+) {
+    // Consume the dismissing Esc/F7 as well. F6 explicitly hands off to the level editor.
+    let closing = *was_designing && keys.any_just_pressed([KeyCode::Escape, KeyCode::F7]);
+    if editor.designing || closing {
+        captured.0 = Some(std::mem::take(&mut *keys));
+    }
+    *was_designing = editor.designing;
+}
+
+pub(in super::super) fn restore_keyboard(
+    mut captured: ResMut<CapturedKeys>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+) {
+    // Keep held modifiers across frames for dictation, paste and undo.
+    if captured.0.is_some() {
+        *keys = captured.0.take().unwrap();
+    }
+}
+
+const WAITING: &str = "Waiting for agent  /  F7 cancels";
+
 pub(in super::super) fn setup(mut commands: Commands) {
     commands
         .spawn((
@@ -481,7 +515,7 @@ pub(in super::super) fn setup(mut commands: Commands) {
                 (4, 12., 0xffae53),
                 (5, 13., 0xc3e6d6),
             ] {
-                let mut label = ui.spawn((
+                let text = (
                     Label(i),
                     Text::new(""),
                     TextFont {
@@ -489,7 +523,35 @@ pub(in super::super) fn setup(mut commands: Commands) {
                         ..default()
                     },
                     TextColor(super::scene::color(color)),
-                ));
+                );
+                if i == 3 {
+                    ui.spawn(Node {
+                        align_items: AlignItems::Center,
+                        column_gap: px(8),
+                        ..default()
+                    })
+                    .with_children(|row| {
+                        let mut ring = BorderColor::all(Color::srgba(1., 0.65, 0.3, 0.22));
+                        ring.top = super::scene::color(0xffae53);
+                        ring.right = super::scene::color(0xffae53);
+                        row.spawn((
+                            AgentSpinner,
+                            Node {
+                                width: px(14),
+                                height: px(14),
+                                flex_shrink: 0.,
+                                display: Display::None,
+                                border_radius: BorderRadius::MAX,
+                                border: UiRect::all(px(2)),
+                                ..default()
+                            },
+                            ring,
+                        ));
+                        row.spawn(text);
+                    });
+                    continue;
+                }
+                let mut label = ui.spawn(text);
                 if i == 2 {
                     label.insert((
                         BackgroundColor(Color::srgba(0.13, 0.19, 0.16, 1.)),
@@ -527,6 +589,8 @@ pub(in super::super) fn update(
     mut typing: MessageReader<KeyboardInput>,
     mut dock: Single<&mut Node, With<Dock>>,
     mut labels: Query<(&Label, &mut Text)>,
+    mut spinner: Single<(&mut Node, &mut UiTransform), (With<AgentSpinner>, Without<Dock>)>,
+    time: Res<Time<Real>>,
 ) {
     use KeyCode::*;
     let allowed = link.as_deref().is_none_or(Client::editing);
@@ -825,7 +889,7 @@ pub(in super::super) fn update(
             } else if studio.dir.is_some() {
                 studio.ticket += 1;
                 studio.brief = std::mem::take(&mut studio.line);
-                studio.status = "Waiting for agent  /  F7 cancels".into();
+                studio.status = WAITING.into();
             } else {
                 studio.status =
                     "Try wood, more leaves or tall grass. Free text needs an agent.".into();
@@ -1002,6 +1066,19 @@ pub(in super::super) fn update(
             Color::srgb(1., 0.65, 0.3),
         );
     }
+    let waiting = !studio.brief.is_empty() && studio.status == WAITING;
+    if waiting {
+        spinner.1.rotation =
+            Rot2::radians((time.elapsed_secs_f64() * 8.0 % std::f64::consts::TAU) as f32);
+    }
+    let display = if waiting {
+        Display::Flex
+    } else {
+        Display::None
+    };
+    if spinner.0.display != display {
+        spinner.0.display = display;
+    }
     for (Label(n), mut t) in &mut labels {
         let line = match n {
             0 => format!(
@@ -1080,6 +1157,55 @@ pub(in super::super) fn update(
 mod tests {
     use super::*;
     use crate::sim::Level;
+
+    #[test]
+    fn design_keyboard_consumes_shortcuts_and_restores_held_modifiers() {
+        let mut app = App::new();
+        app.init_resource::<CapturedKeys>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<LevelEditor>()
+            .add_systems(PreUpdate, capture_keyboard)
+            .add_systems(Last, restore_keyboard);
+        let world = app.world_mut();
+        world.resource_mut::<LevelEditor>().designing = true;
+        let mut keys = world.resource_mut::<ButtonInput<KeyCode>>();
+        keys.press(KeyCode::SuperLeft);
+        for k in [
+            KeyCode::KeyK,
+            KeyCode::F2,
+            KeyCode::F8,
+            KeyCode::Tab,
+            KeyCode::Enter,
+        ] {
+            keys.press(k);
+        }
+        world.run_schedule(PreUpdate);
+        let hidden = world.resource::<ButtonInput<KeyCode>>();
+        assert_eq!(hidden.get_pressed().count(), 0);
+        assert_eq!(hidden.get_just_pressed().count(), 0);
+        world.run_schedule(Last);
+        let mut keys = world.resource_mut::<ButtonInput<KeyCode>>();
+        assert!(keys.pressed(KeyCode::SuperLeft));
+        keys.reset_all();
+        keys.press(KeyCode::Escape);
+        world.resource_mut::<LevelEditor>().designing = false;
+        world.run_schedule(PreUpdate);
+        assert!(
+            !world
+                .resource::<ButtonInput<KeyCode>>()
+                .just_pressed(KeyCode::Escape)
+        );
+        world.run_schedule(Last);
+        let mut keys = world.resource_mut::<ButtonInput<KeyCode>>();
+        keys.reset_all();
+        keys.press(KeyCode::KeyK);
+        world.run_schedule(PreUpdate);
+        assert!(
+            world
+                .resource::<ButtonInput<KeyCode>>()
+                .just_pressed(KeyCode::KeyK)
+        );
+    }
 
     #[test]
     fn embassy_body_pin_can_edit_visible_wheel_without_replacing_collision() {

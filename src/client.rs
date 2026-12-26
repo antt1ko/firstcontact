@@ -1056,7 +1056,9 @@ fn launch(
         ),
     );
     app.add_systems(Update, scene::finish_warmup);
-    app.init_resource::<escape_menu::EscapeMenu>();
+    app.init_resource::<escape_menu::EscapeMenu>()
+        .init_resource::<level_editor::design::CapturedKeys>()
+        .add_systems(Last, level_editor::design::restore_keyboard);
     if let Some(link) = link {
         app.insert_resource(link);
     }
@@ -1209,11 +1211,12 @@ fn launch(
         .add_systems(
             PreUpdate,
             (
+                level_editor::design::update,
+                level_editor::design::capture_keyboard,
                 escape_menu::update,
                 feedback::edit,
                 browser::browse,
                 main_menu::update,
-                level_editor::design::update,
                 input,
                 scene::scenery,
             )

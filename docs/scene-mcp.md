@@ -27,6 +27,10 @@ game and a loopback bridge. Only one bridge should run per OS user.
 | Redo | Cmd+Shift+Z or Ctrl+Shift+Z |
 | Save offline | F6 and Save .map.json. This writes the map in this checkout. |
 
+While F7 is open, typing takes priority over game shortcuts, including K for
+kits. The amber spinner indicates a submitted request is waiting for a reply.
+It does not indicate whether an agent is connected. Press F7 to cancel.
+
 Quick phrases run locally without a provider. Try “make this brick and 3 m
 tall”, “a bit lower”, “waist high”, “more leaves”, “lower branches”, “wider
 branches”, “different grass” or “ferns”. Pin the trunk to reshape a crown.
