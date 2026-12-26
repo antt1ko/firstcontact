@@ -76,6 +76,7 @@ pub(super) enum Request {
     Ping(u16),
     /// Ask for the server's map list again, as when the lobby opens (#204).
     Maps,
+    Edit(super::editing::Request),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -117,6 +118,9 @@ pub(super) enum Reply {
     /// Every spinner's state, when a shot, a body or a new round changes it
     /// in a way the client cannot foresee (#851).
     Spins(crate::sim::spinners::SpinStates),
+    Editing(bool),
+    EditDenied(String),
+    Edited([u8; 32], Vec<u8>),
 }
 
 pub(super) struct Route {
@@ -291,6 +295,9 @@ pub(super) struct Channel {
     /// Lines ever added to the console, including ones scrolled out.
     pub printed: u64,
     pub admin: bool,
+    pub editing: bool,
+    pub edits: Vec<([u8; 32], Vec<u8>)>,
+    pub edit_error: Option<String>,
     pub password_verified: bool,
     pub iff: Option<super::Iff>,
     /// The glass panes' states the server last sent (#366).
@@ -423,6 +430,9 @@ impl Channel {
             .is_some_and(|(due, _, _)| *due <= self.tick)
         {
             match self.incoming.pop_front().unwrap() {
+                (_, false, Reply::Editing(enabled)) => self.editing = enabled,
+                (_, false, Reply::Edited(rev, data)) => self.edits.push((rev, data)),
+                (_, false, Reply::EditDenied(reason)) => self.edit_error = Some(reason),
                 (_, false, Reply::Chat(id, text)) => {
                     let sender = self
                         .scores

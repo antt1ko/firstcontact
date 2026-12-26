@@ -1094,6 +1094,8 @@ pub fn vehicle_cover_boxes(kind: &str) -> &'static [([f32; 3], [f32; 3], u32)] {
 fn intern_scenery(name: &str) -> Option<&'static str> {
     Some(match name {
         "fir" => "fir",
+        "fir_boughs" => "fir_boughs",
+        "birch_leaves" => "birch_leaves",
         "pine" => "pine",
         "birch" => "birch",
         "shrub" => "shrub",

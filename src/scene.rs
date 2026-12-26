@@ -1626,53 +1626,57 @@ fn spawn_map(
         });
         (net_mesh, net_mat, pole_mesh, pole_mat)
     });
-    let birch_assets = map.1.iter().any(|(n, _)| *n == "birch").then(|| {
-        use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-        let bark_img = Image::new(
-            Extent3d {
-                width: 128,
-                height: 128,
-                depth_or_array_layers: 1,
-            },
-            TextureDimension::D2,
-            build_birch_bark_pixels(128),
-            TextureFormat::Rgba8UnormSrgb,
-            default(),
-        );
-        let leaf_img = Image::new(
-            Extent3d {
-                width: 128,
-                height: 128,
-                depth_or_array_layers: 1,
-            },
-            TextureDimension::D2,
-            build_birch_leaf_pixels(128),
-            TextureFormat::Rgba8UnormSrgb,
-            default(),
-        );
-        let (trunk_mesh, canopy_mesh) = build_birch_meshes();
-        let trunk_mat = materials.add(StandardMaterial {
-            base_color: Color::WHITE,
-            base_color_texture: Some(images.add(bark_img)),
-            perceptual_roughness: 0.90,
-            ..default()
+    let birch_assets = map
+        .1
+        .iter()
+        .any(|(n, _)| matches!(*n, "birch" | "birch_leaves"))
+        .then(|| {
+            use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+            let bark_img = Image::new(
+                Extent3d {
+                    width: 128,
+                    height: 128,
+                    depth_or_array_layers: 1,
+                },
+                TextureDimension::D2,
+                build_birch_bark_pixels(128),
+                TextureFormat::Rgba8UnormSrgb,
+                default(),
+            );
+            let leaf_img = Image::new(
+                Extent3d {
+                    width: 128,
+                    height: 128,
+                    depth_or_array_layers: 1,
+                },
+                TextureDimension::D2,
+                build_birch_leaf_pixels(128),
+                TextureFormat::Rgba8UnormSrgb,
+                default(),
+            );
+            let (trunk_mesh, canopy_mesh) = build_birch_meshes();
+            let trunk_mat = materials.add(StandardMaterial {
+                base_color: Color::WHITE,
+                base_color_texture: Some(images.add(bark_img)),
+                perceptual_roughness: 0.90,
+                ..default()
+            });
+            let canopy_mat = materials.add(StandardMaterial {
+                base_color: Color::WHITE,
+                base_color_texture: Some(images.add(leaf_img)),
+                alpha_mode: AlphaMode::Mask(0.28),
+                perceptual_roughness: 0.88,
+                cull_mode: None,
+                double_sided: false,
+                ..default()
+            });
+            (
+                meshes.add(trunk_mesh),
+                trunk_mat,
+                meshes.add(canopy_mesh),
+                canopy_mat,
+            )
         });
-        let canopy_mat = materials.add(StandardMaterial {
-            base_color: Color::WHITE,
-            base_color_texture: Some(images.add(leaf_img)),
-            alpha_mode: AlphaMode::Mask(0.28),
-            perceptual_roughness: 0.88,
-            cull_mode: None,
-            double_sided: false,
-            ..default()
-        });
-        (
-            meshes.add(trunk_mesh),
-            trunk_mat,
-            meshes.add(canopy_mesh),
-            canopy_mat,
-        )
-    });
     let wheel_mesh = map
         .1
         .iter()
@@ -1765,6 +1769,39 @@ fn spawn_map(
                         },
                     ));
                 }
+            }
+            continue;
+        }
+        // A second, differently oriented whorl shares the original mesh and
+        // foliage materials. Never instance another trunk or its collider.
+        if *name == "fir_boughs" {
+            let path = crate::map_art::path("fir.glb");
+            for (primitive, index) in [(0, 0), (2, 2), (4, 2)] {
+                commands.spawn((
+                    Mesh3d(assets.load(
+                        GltfAssetLabel::Primitive { mesh: 0, primitive }.from_asset(path.clone()),
+                    )),
+                    MeshMaterial3d::<StandardMaterial>(
+                        assets.load(
+                            GltfAssetLabel::Material {
+                                index,
+                                is_scale_inverted: false,
+                            }
+                            .from_asset(path.clone()),
+                        ),
+                    ),
+                    *pose,
+                ));
+            }
+            continue;
+        }
+        if *name == "birch_leaves" {
+            if let Some((_, _, mesh, material)) = &birch_assets {
+                commands.spawn((
+                    Mesh3d(mesh.clone()),
+                    MeshMaterial3d(material.clone()),
+                    *pose,
+                ));
             }
             continue;
         }
