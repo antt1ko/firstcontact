@@ -2519,11 +2519,13 @@ name = "fc-server"
 version = "0.0.0"
 dependencies = [
  "avian3d",
+ "base64",
  "bevy",
  "fc-sim",
  "flate2",
  "getrandom 0.3.4",
  "hmac",
+ "image",
  "postcard",
  "serde",
  "serde_json",
@@ -2535,7 +2537,9 @@ name = "fc-sim"
 version = "0.0.0"
 dependencies = [
  "avian3d",
+ "base64",
  "bevy",
+ "image",
  "serde",
  "serde_json",
  "sha2",

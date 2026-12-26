@@ -17,6 +17,8 @@ const TICK: Duration = Duration::from_nanos(15_625_000);
 const MAX_RECOVERY: u8 = 16;
 #[path = "delta.rs"]
 mod delta;
+#[path = "editing.rs"]
+pub mod editing;
 // At 64 Hz, allow up to 94 ms for a split input batch to arrive.
 const INPUT_GRACE: u8 = 6;
 #[path = "game_log.rs"]
@@ -2093,6 +2095,7 @@ Commands (type them here or in chat with a leading /):
   /admin <password>   the same as /login
   /logout             give up admin rights on this connection
 Admins only:
+  /edit on|off        toggle session map editing (F7)
   /map <name>         switch map
   /map next           switch to the next map in the server's rotation
   /iff names|los|reticle|off   set teammate name visibility
@@ -2385,6 +2388,8 @@ struct Peer {
     throttle: chat::Throttle,
     message: Option<String>,
     command: Option<String>,
+    edit: Option<editing::Request>,
+    editing: bool,
     catch_up: bool,
     credit: u8,
     backlog_ticks: u8,
@@ -2533,7 +2538,14 @@ impl Peer {
     ) -> io::Result<Option<Shot>> {
         self.idle_ticks = self.idle_ticks.saturating_add(1);
         for _ in 0..16 {
-            let Some(request) = self.wire.receive::<transport::Request>(2048)? else {
+            let Some(request) =
+                self.wire
+                    .receive::<transport::Request>(if self.admin && self.editing {
+                        32768
+                    } else {
+                        2048
+                    })?
+            else {
                 break;
             };
             match request {
@@ -2582,6 +2594,15 @@ impl Peer {
                 transport::Request::Chat(text) => {
                     if self.player.health.hp > 0 && self.throttle.accept(&text, Instant::now()) {
                         self.message = Some(text.trim().to_owned());
+                    }
+                }
+                transport::Request::Edit(edit) => {
+                    if self.admin && self.editing && self.edit.is_none() {
+                        self.edit = Some(edit);
+                    } else {
+                        self.wire.send(&transport::Reply::EditDenied(
+                            "Enable edit mode as admin first.".into(),
+                        ))?;
                     }
                 }
                 transport::Request::Maps => self.owe_maps = true,
@@ -3544,6 +3565,7 @@ pub fn serve_with_art(
     let mut restat = false;
     let mut current_slug = maps::active_slug(level);
     let mut bytes = maps::bytes(level)?;
+    let mut live = editing::Live::default();
     if bytes.len() > map_join::MAX_BYTES {
         return Err(io::Error::other("multiplayer map exceeds 2 MiB"));
     }
@@ -3812,6 +3834,59 @@ pub fn serve_with_art(
                 p.owe_maps = p.wire.send(&list).is_err();
             }
         }
+        if live
+            .owner
+            .is_some_and(|id| !peers.iter().any(|p| p.id == id && p.admin))
+        {
+            live = editing::Live::default();
+        }
+        for peer in &mut peers {
+            let enabled = peer.admin && live.owner == Some(peer.id);
+            if enabled != peer.editing
+                && peer.wire.send(&transport::Reply::Editing(enabled)).is_ok()
+            {
+                peer.editing = enabled;
+            }
+            if !enabled {
+                peer.edit = None;
+            }
+        }
+        if let Some(editor) = peers
+            .iter_mut()
+            .find(|p| Some(p.id) == live.owner && p.admin)
+            && let Some(request) = editor.edit.take()
+        {
+            let id = editor.id;
+            let player = &peers.iter().find(|p| p.id == id).unwrap().player;
+            let occupants = peers
+                .iter()
+                .map(|p| p.player.feet)
+                .chain(bots.iter().map(|b| b.player.feet));
+            let result = if !joining.is_empty() {
+                Err("A player is downloading the map. Retry after they join.".to_owned())
+            } else {
+                live.apply(
+                    request,
+                    &mut map,
+                    &mut revision,
+                    &mut bytes,
+                    player,
+                    occupants,
+                )
+            };
+            match result {
+                Ok(change) => {
+                    nav = crate::nav::Nav::default();
+                    let update = transport::Reply::Edited(revision, change);
+                    peers.retain_mut(|peer| peer.wire.send(&update).is_ok());
+                }
+                Err(reason) => {
+                    if let Some(peer) = peers.iter_mut().find(|p| p.id == id) {
+                        let _ = peer.wire.send(&transport::Reply::EditDenied(reason));
+                    }
+                }
+            }
+        }
         let orders: Vec<_> = peers
             .iter_mut()
             .filter_map(|p| {
@@ -3834,7 +3909,9 @@ pub fn serve_with_art(
             {
                 p.player.health.shield = 0;
             }
-            let result = if first == Some("/login") {
+            let result = if first == Some("/edit") {
+                live.toggle(admin, sender, text.trim())
+            } else if first == Some("/login") {
                 let guess = text.split_whitespace().nth(1).unwrap_or("");
                 match peers.iter_mut().find(|p| p.id == sender) {
                     Some(p) if p.password_verified => Err("You are already an admin.".into()),
@@ -4466,6 +4543,7 @@ pub fn serve_with_art(
             }
         }
         if let Some((new_slug, target, new_rev, new_bytes, scene)) = switch_to.take() {
+            live = editing::Live::default();
             // A new map starts with its own time of day and weather (#491).
             environment = crate::weather::Environment::default();
             if art.len() > crate::map_art::SCENE_ID {
@@ -5358,6 +5436,8 @@ pub fn serve_with_art(
                 throttle: default(),
                 message: None,
                 command: None,
+                edit: None,
+                editing: false,
                 catch_up,
                 credit: 0,
                 backlog_ticks: 0,
@@ -5732,6 +5812,51 @@ mod prediction {
             self.channel.environment
         }
         /// Whether the server lets this client use the admin controls.
+        pub fn editing(&self) -> bool {
+            self.admin() && self.channel.editing && self.error.is_none()
+        }
+        pub fn edit_error(&mut self) -> Option<String> {
+            self.channel.edit_error.take()
+        }
+        pub fn editor_session(&self) -> io::Result<editing::EditorSession> {
+            editing::EditorSession::from_map_file(
+                self.level,
+                Default::default(),
+                serde_json::from_slice(&serde_json::to_vec(&self.file)?)?,
+            )
+        }
+        pub fn propose(
+            &mut self,
+            base: [u8; 32],
+            eye: Vec3,
+            forward: Vec3,
+            surface: usize,
+            patch: Option<editing::Patch>,
+        ) -> Result<(), String> {
+            if !self.editing() || base != self.revision {
+                return Err("Pin a surface in admin edit mode.".into());
+            }
+            let patch = patch
+                .map(|p| serde_json::to_string(&p))
+                .transpose()
+                .map_err(|e| e.to_string())?;
+            if patch.as_ref().is_some_and(|p| p.len() > 30000) {
+                return Err("Split this edit into smaller pieces.".into());
+            }
+            self.channel.edit_error = None;
+            self.channel
+                .reliable(
+                    &mut self.wire,
+                    transport::Request::Edit(editing::Request {
+                        base,
+                        eye,
+                        forward,
+                        surface,
+                        patch,
+                    }),
+                )
+                .map_err(|e| e.to_string())
+        }
         pub fn admin(&self) -> bool {
             self.channel.admin
         }
@@ -5891,6 +6016,12 @@ mod prediction {
             let previous_tick = self.authoritative_tick;
             let udp_before = self.channel.received;
             let frames = self.channel.frames(&mut self.wire)?;
+            for (rev, change) in self.channel.edits.drain(..) {
+                let mut next = editing::receive(&mut self.file, self.level, rev, &change)?;
+                editing::preserve(map, &mut next);
+                self.revision = rev;
+                *map = next;
+            }
             if let Some(launch) = self.channel.fatal_launcher.take() {
                 self.recording.fatal_launcher = Some(launch);
             }
@@ -7919,6 +8050,154 @@ mod tests {
 
     #[cfg(feature = "client")]
     #[test]
+    fn live_edit_requires_a_grant_and_reaches_observers_and_late_joiners() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let _ = serve(listener, Level::Range, &[], GameMode::Deathmatch);
+        });
+        let mut a = Client::with_latency(&addr, 0).unwrap();
+        let mut b = Client::with_latency(&addr, 0).unwrap();
+        let (mut ma, mut pa) = a.world();
+        let (mut mb, mut pb) = b.world();
+        let old = ma.4.unwrap();
+        let pump = |a: &mut Client,
+                    b: &mut Client,
+                    ma: &mut Range,
+                    mb: &mut Range,
+                    pa: &mut Player,
+                    pb: &mut Player,
+                    ticks: usize| {
+            for _ in 0..ticks {
+                a.update(Input::default(), pa, ma).unwrap();
+                b.update(Input::default(), pb, mb).unwrap();
+                std::thread::sleep(Duration::from_millis(16));
+            }
+        };
+        let eye = vec3(0., 1.55, 0.);
+        let aim = (vec3(8., 1., -4.) - eye).normalize();
+        let wall = ma.ray(eye, aim, 30.).unwrap();
+        assert_eq!(wall.name, "wall");
+        let patch = || {
+            Some(editing::Patch {
+                material: Some("wood".into()),
+                height_m: Some(2.5),
+                ..default()
+            })
+        };
+        assert!(a.propose(old, eye, aim, wall.surface, patch()).is_err());
+        a.say("/edit on".into());
+        b.say("/logout".into());
+        pump(&mut a, &mut b, &mut ma, &mut mb, &mut pa, &mut pb, 40);
+        assert!(a.editing());
+        assert!(!b.admin());
+        assert!(!b.editing());
+        a.propose(old, eye, aim, wall.surface, patch()).unwrap();
+        pump(&mut a, &mut b, &mut ma, &mut mb, &mut pa, &mut pb, 40);
+        assert_ne!(ma.4, Some(old), "{:?}", a.edit_error());
+        assert_eq!(mb.4, ma.4);
+        assert_eq!(mb.0[wall.surface].size.y, 2.5);
+        assert_eq!(mb.0[wall.surface].name, "wood");
+        assert!(a.propose(old, eye, aim, wall.surface, patch()).is_err());
+        // A tile larger than the normal input frame must reach current peers
+        // and be included in the exact bytes downloaded by a new arrival.
+        use base64::Engine;
+        let mut jpeg = Vec::new();
+        let pixels: Vec<u8> = (0..128 * 128 * 3).map(|i| (i * 31) as u8).collect();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode(&pixels, 128, 128, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let tile = base64::engine::general_purpose::STANDARD.encode(jpeg);
+        assert!(tile.len() > 2048);
+        // Keep aiming at the wall while changing the ground underfoot by ID.
+        let ground = ma.ray(eye, Vec3::NEG_Y, 3.).unwrap().surface;
+        assert_eq!(ma.0[ground].name, "ground");
+        a.propose(
+            ma.4.unwrap(),
+            eye,
+            aim,
+            wall.surface,
+            Some(editing::Patch {
+                tile: Some(tile.clone()),
+                texture_index: Some(ground),
+                ..default()
+            }),
+        )
+        .unwrap();
+        pump(&mut a, &mut b, &mut ma, &mut mb, &mut pa, &mut pb, 35);
+        assert_eq!(
+            mb.5.surface_tiles.get(&ground),
+            Some(&tile),
+            "{:?}",
+            a.edit_error()
+        );
+        let late = Client::with_latency(&addr, 0).unwrap();
+        let (mc, _) = late.world();
+        assert_eq!(mc.5.surface_tiles, mb.5.surface_tiles);
+        assert_eq!(mc.4, ma.4);
+        assert_eq!(mc.0[wall.surface].name, "wood");
+        // The Ready message crosses TCP after connect returns. Don't edit
+        // until the newcomer has a seat on the old revision.
+        pump(&mut a, &mut b, &mut ma, &mut mb, &mut pa, &mut pb, 10);
+        a.propose(ma.4.unwrap(), eye, aim, wall.surface + 1, None)
+            .unwrap();
+        pump(&mut a, &mut b, &mut ma, &mut mb, &mut pa, &mut pb, 25);
+        assert!(a.edit_error().unwrap().contains("pin"));
+        assert_eq!(mb.0[wall.surface].name, "wood");
+        a.propose(ma.4.unwrap(), eye, aim, wall.surface, None)
+            .unwrap();
+        pump(&mut a, &mut b, &mut ma, &mut mb, &mut pa, &mut pb, 30);
+        assert!(mb.5.surface_tiles.is_empty());
+        for step in [1, -1, -1] {
+            a.propose(
+                ma.4.unwrap(),
+                eye,
+                aim,
+                wall.surface,
+                Some(editing::Patch {
+                    step: Some(step),
+                    ..default()
+                }),
+            )
+            .unwrap();
+            pump(&mut a, &mut b, &mut ma, &mut mb, &mut pa, &mut pb, 30);
+            assert_eq!(mb.5.surface_tiles.contains_key(&ground), step == 1);
+            assert_eq!(ma.4, mb.4);
+        }
+        assert_eq!(mb.0[wall.surface].name, "wall", "{:?}", a.edit_error());
+        // A sparse selection must never replace the unselected solid between its IDs.
+        let n = a.editor_session().unwrap().file.solids.len();
+        let create: editing::Patch = serde_json::from_value(serde_json::json!({
+            "action":{"kind":"create","boxes":[
+                {"center":[2,1,-2],"size":[0.2,2,0.2],"material":"wood"},
+                {"center":[3,1,-2],"size":[0.2,2,0.2],"material":"metal"},
+                {"center":[4,1,-2],"size":[0.2,2,0.2],"material":"wood"}
+            ]},"site":[2,1,-2]
+        }))
+        .unwrap();
+        let transform: editing::Patch = serde_json::from_value(serde_json::json!({
+            "action":{"kind":"transform","indices":[n,n+2],"translation":[0,0,-1]},
+            "site":[3,1,-3]
+        }))
+        .unwrap();
+        for change in [create, transform] {
+            a.propose(ma.4.unwrap(), eye, aim, wall.surface, Some(change))
+                .unwrap();
+            pump(&mut a, &mut b, &mut ma, &mut mb, &mut pa, &mut pb, 30);
+            assert_eq!(a.edit_error(), None);
+            assert_eq!(ma.4, mb.4);
+        }
+        assert_eq!(
+            [n, n + 1, n + 2].map(|i| mb.0[i].pose.translation.z),
+            [-3., -2., -3.]
+        );
+        a.say("/edit off".into());
+        b.say("/edit on".into());
+        pump(&mut a, &mut b, &mut ma, &mut mb, &mut pa, &mut pb, 24);
+        assert!(!a.editing() && !b.editing());
+    }
+    #[cfg(feature = "client")]
+    #[test]
     fn seamless_map_switch_transitions_connected_client_preserving_name_and_admin() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -8653,6 +8932,8 @@ mod tests {
             throttle: default(),
             message: None,
             command: None,
+            edit: None,
+            editing: false,
             catch_up: true,
             credit: 0,
             backlog_ticks: 0,
@@ -9395,8 +9676,8 @@ mod tests {
         let encoded =
             transport::encode(&transport::Reply::Welcome(Level::Embassy, 3, revision)).unwrap();
         assert!(
-            encoded.starts_with(b"FC64"),
-            "expected FC64 tag, got {:?}",
+            encoded.starts_with(b"FC65"),
+            "expected FC65 tag, got {:?}",
             &encoded[..4.min(encoded.len())]
         );
         match transport::decode::<transport::Reply>(&encoded).unwrap() {
@@ -9418,7 +9699,7 @@ mod tests {
             b"FC29", b"FC30", b"FC31", b"FC32", b"FC33", b"FC34", b"FC35", b"FC36", b"FC37",
             b"FC38", b"FC39", b"FC40", b"FC41", b"FC42", b"FC43", b"FC44", b"FC45", b"FC46",
             b"FC47", b"FC48", b"FC49", b"FC50", b"FC51", b"FC52", b"FC53", b"FC54", b"FC55",
-            b"FC56", b"FC57", b"FC58", b"FC59", b"FC60", b"FC61", b"FC62", b"FC63",
+            b"FC56", b"FC57", b"FC58", b"FC59", b"FC60", b"FC61", b"FC62", b"FC63", b"FC64",
         ] {
             let mut legacy = tag.to_vec();
             legacy.extend_from_slice(&[0; 8]);

@@ -70,6 +70,7 @@ pub enum AdminAction {
     PreviousMaps,
     NextMaps,
     SwitchMap,
+    EditMap,
     Kick(usize),
     Login,
     Logout,
@@ -237,6 +238,7 @@ impl AdminAction {
             Self::NextMaps => "Next",
             Self::PreviousMaps => "Prev",
             Self::SwitchMap => "Switch Map",
+            Self::EditMap => "Toggle Edit (F7)",
             Self::Kick(_) => "Kick",
             Self::Login => "Log In",
             Self::Logout => "Sign Out",
@@ -405,6 +407,7 @@ impl ServerControls {
                 return None;
             }
             AdminAction::Login => return self.submit(Field::Login),
+            AdminAction::EditMap => "/edit".into(),
             AdminAction::SwitchMap => match &self.choice {
                 Some(slug) => format!("/map {slug}"),
                 None => {
@@ -1033,6 +1036,7 @@ pub(super) fn setup(mut commands: Commands) {
                                 row.spawn(btn(AdminAction::Maps, calm))
                                     .with_child((DropdownLabel::Map, label("", 13., amber)));
                                 row.spawn(btn(AdminAction::SwitchMap, warn));
+                                row.spawn(btn(AdminAction::EditMap, calm));
                             });
                             right.spawn((MapList, dropdown()));
                             setting(right, "TIME OF DAY", muted, |row| {

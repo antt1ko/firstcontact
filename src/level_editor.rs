@@ -2,13 +2,18 @@
 //! spawn points, saving/reopening `#34` `.map.json` files, and instant
 //! playtesting inside First Contact (Issue #27).
 
+#[path = "design.rs"]
+pub(super) mod design;
+
 use super::{Controls, browser, hud_style, scene, settings};
 use crate::net;
-use crate::sim::maps::{MapFile, SceneryData, SolidData, SpawnData};
-use crate::sim::{Level, Player, Range};
+#[cfg(test)]
+use crate::sim::Level;
+#[cfg(test)]
+use crate::sim::maps::{MapFile, SolidData, SpawnData};
+use crate::sim::{Player, Range};
 use bevy::prelude::*;
 use std::io;
-use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditorAction {
@@ -53,189 +58,12 @@ impl EditorAction {
     }
 }
 
-#[derive(Clone, Debug)]
-enum UndoEntry {
-    Solid,
-    Scenery,
-    Spawn(usize, SpawnData),
-}
-
-/// Pure, testable level-editing session backed by a `#34` `MapFile`.
-/// Every mutation validates against `MapFile::to_range` so saved maps are
-/// guaranteed to load identically on both client and headless server.
-#[derive(Debug)]
-pub struct EditorSession {
-    pub level: Level,
-    pub path: PathBuf,
-    pub file: MapFile,
-    history: Vec<UndoEntry>,
-    next_spawn: usize,
-}
-
-impl EditorSession {
-    pub fn open(level: Level, path: PathBuf) -> io::Result<Self> {
-        let bytes = std::fs::read(&path)?;
-        let file: MapFile = serde_json::from_slice(&bytes)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        file.validate(level)?;
-        Ok(Self {
-            level,
-            path,
-            file,
-            history: Vec::new(),
-            next_spawn: 0,
-        })
-    }
-
-    #[cfg(test)]
-    pub fn from_map_file(level: Level, path: PathBuf, file: MapFile) -> io::Result<Self> {
-        file.validate(level)?;
-        Ok(Self {
-            level,
-            path,
-            file,
-            history: Vec::new(),
-            next_spawn: 0,
-        })
-    }
-
-    pub fn place_solid(
-        &mut self,
-        name: &str,
-        ground_pos: Vec3,
-        size: Vec3,
-        yaw: f32,
-        color: u32,
-    ) -> io::Result<Range> {
-        let rot = Quat::from_rotation_y(yaw).to_array();
-        let solid = SolidData {
-            name: name.to_owned(),
-            pos: [ground_pos.x, ground_pos.y + size.y * 0.5, ground_pos.z],
-            rot,
-            size: size.to_array(),
-            color,
-            collision_only: false,
-        };
-        self.file.solids.push(solid);
-        match self.file.to_range(self.level) {
-            Ok(range) => {
-                self.history.push(UndoEntry::Solid);
-                Ok(range)
-            }
-            Err(err) => {
-                self.file.solids.pop();
-                Err(err)
-            }
-        }
-    }
-
-    pub fn place_scenery(&mut self, name: &str, ground_pos: Vec3, yaw: f32) -> io::Result<Range> {
-        let rot = Quat::from_rotation_y(yaw).to_array();
-        let item = SceneryData {
-            name: name.to_owned(),
-            pos: ground_pos.to_array(),
-            rot,
-            scale: [1.0, 1.0, 1.0],
-        };
-        self.file.scenery.push(item);
-        match self.file.to_range(self.level) {
-            Ok(range) => {
-                self.history.push(UndoEntry::Scenery);
-                Ok(range)
-            }
-            Err(err) => {
-                self.file.scenery.pop();
-                Err(err)
-            }
-        }
-    }
-
-    pub fn set_spawn(&mut self, pos: Vec3, yaw: f32) -> io::Result<Range> {
-        if self.file.spawns.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "map has no spawn slots",
-            ));
-        }
-        let idx = self.next_spawn % self.file.spawns.len();
-        let prev = self.file.spawns[idx];
-        self.file.spawns[idx] = SpawnData {
-            pos: [pos.x, pos.z],
-            yaw,
-        };
-        match self.file.to_range(self.level) {
-            Ok(range) => {
-                if range.overlaps(Vec3::new(pos.x, pos.y + 0.05, pos.z), 1.75) {
-                    self.file.spawns[idx] = prev;
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "spawn point overlaps solid geometry",
-                    ));
-                }
-                self.next_spawn = (idx + 1) % self.file.spawns.len();
-                self.history.push(UndoEntry::Spawn(idx, prev));
-                Ok(range)
-            }
-            Err(err) => {
-                self.file.spawns[idx] = prev;
-                Err(err)
-            }
-        }
-    }
-
-    pub fn undo(&mut self) -> io::Result<Option<Range>> {
-        let Some(entry) = self.history.pop() else {
-            return Ok(None);
-        };
-        match entry {
-            UndoEntry::Solid => {
-                self.file.solids.pop();
-            }
-            UndoEntry::Scenery => {
-                self.file.scenery.pop();
-            }
-            UndoEntry::Spawn(idx, prev) => {
-                if let Some(slot) = self.file.spawns.get_mut(idx) {
-                    *slot = prev;
-                    self.next_spawn = idx;
-                }
-            }
-        }
-        self.file.to_range(self.level).map(Some)
-    }
-
-    /// Save the validated `MapFile` atomically to `dest` and return its SHA-256 revision.
-    pub fn save_to(&self, dest: &Path) -> io::Result<[u8; 32]> {
-        self.file.validate(self.level)?;
-        let json = serde_json::to_vec_pretty(&self.file)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let rev: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&json).into();
-        if let Some(parent) = dest.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = dest.with_extension("map.json.tmp");
-        std::fs::write(&tmp, &json)?;
-        std::fs::rename(&tmp, dest)?;
-        Ok(rev)
-    }
-
-    pub fn summary(&self) -> String {
-        format!(
-            "Map: {:?}   |   Solids: {}   |   Scenery: {}   |   Spawns: {}   |   Undo: {}",
-            self.level,
-            self.file.solids.len(),
-            self.file.scenery.len(),
-            self.file.spawns.len(),
-            self.history.len()
-        )
-    }
-}
+pub use crate::net::editing::EditorSession;
 
 #[derive(Resource, Default)]
 pub(super) struct LevelEditor {
     pub open: bool,
+    pub designing: bool,
     pub session: Option<EditorSession>,
     pub feedback: String,
 }
@@ -388,6 +216,12 @@ pub(super) fn update(
     mut feedback_q: Query<&mut Text, (With<FeedbackText>, Without<StatusText>)>,
     interactions: Query<(&Interaction, &EditorBtn), Changed<Interaction>>,
 ) {
+    if state.designing || keys.just_pressed(KeyCode::F7) {
+        if let Ok(mut node) = root_q.single_mut() {
+            node.display = Display::None;
+        }
+        return;
+    }
     let occluded = link.is_some()
         || prefs.open
         || browser.open
@@ -446,6 +280,7 @@ pub(super) fn update(
             state.open = false;
             continue;
         }
+        let state = &mut *state;
         let Some(sess) = state.session.as_mut() else {
             state.feedback = "No map file loaded.".into();
             continue;
@@ -506,7 +341,8 @@ pub(super) fn update(
             EditorAction::Playtest => Ok(None),
         };
         match res {
-            Ok(Some(built)) => {
+            Ok(Some(mut built)) => {
+                net::editing::stamp(&mut built, &sess.file);
                 *map = built;
                 state.feedback = format!("Applied {} — press F6 to playtest.", action.label());
             }

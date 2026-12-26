@@ -1,0 +1,949 @@
+//! Shared offline and authoritative map editing. Only data operations, never paths from the wire.
+use crate::sim::{
+    Level, Player, Range,
+    maps::{MapFile, SolidData, SpawnData},
+};
+use bevy::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
+#[path = "vicinity.rs"]
+mod vicinity;
+pub use vicinity::{Action, Plan, movable};
+#[derive(Clone, Debug)]
+pub enum UndoEntry {
+    Patch(usize, SolidData, Option<String>),
+    Tile(usize, Option<String>),
+    Group(usize, usize),
+    Transform(Vec<(usize, SolidData)>),
+    Detail(Vec3, usize, usize, Vec<(usize, String)>),
+    Solid,
+    Scenery,
+    Spawn(usize, SpawnData),
+}
+
+/// Pure, testable level-editing session backed by a `#34` `MapFile`.
+/// Every mutation validates against `MapFile::to_range` so saved maps are
+/// guaranteed to load identically on both client and headless server.
+#[derive(Debug)]
+pub struct EditorSession {
+    pub level: Level,
+    pub path: PathBuf,
+    pub file: MapFile,
+    pub history: Vec<UndoEntry>,
+    next_spawn: usize,
+}
+
+impl EditorSession {
+    pub fn open(level: Level, path: PathBuf) -> io::Result<Self> {
+        let bytes = std::fs::read(&path)?;
+        let file: MapFile = serde_json::from_slice(&bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        file.validate(level)?;
+        Ok(Self {
+            level,
+            path,
+            file,
+            history: Vec::new(),
+            next_spawn: 0,
+        })
+    }
+
+    pub fn from_map_file(level: Level, path: PathBuf, file: MapFile) -> io::Result<Self> {
+        file.validate(level)?;
+        Ok(Self {
+            level,
+            path,
+            file,
+            history: Vec::new(),
+            next_spawn: 0,
+        })
+    }
+
+    pub fn place_solid(
+        &mut self,
+        name: &str,
+        ground_pos: Vec3,
+        size: Vec3,
+        yaw: f32,
+        color: u32,
+    ) -> io::Result<Range> {
+        let rot = Quat::from_rotation_y(yaw).to_array();
+        let solid = SolidData {
+            name: name.to_owned(),
+            pos: [ground_pos.x, ground_pos.y + size.y * 0.5, ground_pos.z],
+            rot,
+            size: size.to_array(),
+            color,
+            collision_only: false,
+        };
+        self.file.solids.push(solid);
+        match self.file.to_range(self.level) {
+            Ok(range) => {
+                self.history.push(UndoEntry::Solid);
+                Ok(range)
+            }
+            Err(err) => {
+                self.file.solids.pop();
+                Err(err)
+            }
+        }
+    }
+
+    pub fn place_scenery(&mut self, name: &str, ground_pos: Vec3, yaw: f32) -> io::Result<Range> {
+        let rot = Quat::from_rotation_y(yaw).to_array();
+        let item = SceneryData {
+            name: name.to_owned(),
+            pos: ground_pos.to_array(),
+            rot,
+            scale: [1.0, 1.0, 1.0],
+        };
+        self.file.scenery.push(item);
+        match self.file.to_range(self.level) {
+            Ok(range) => {
+                self.history.push(UndoEntry::Scenery);
+                Ok(range)
+            }
+            Err(err) => {
+                self.file.scenery.pop();
+                Err(err)
+            }
+        }
+    }
+
+    pub fn set_spawn(&mut self, pos: Vec3, yaw: f32) -> io::Result<Range> {
+        if self.file.spawns.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "map has no spawn slots",
+            ));
+        }
+        let idx = self.next_spawn % self.file.spawns.len();
+        let prev = self.file.spawns[idx];
+        self.file.spawns[idx] = SpawnData {
+            pos: [pos.x, pos.z],
+            yaw,
+        };
+        match self.file.to_range(self.level) {
+            Ok(range) => {
+                if range.overlaps(Vec3::new(pos.x, pos.y + 0.05, pos.z), 1.75) {
+                    self.file.spawns[idx] = prev;
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "spawn point overlaps solid geometry",
+                    ));
+                }
+                self.next_spawn = (idx + 1) % self.file.spawns.len();
+                self.history.push(UndoEntry::Spawn(idx, prev));
+                Ok(range)
+            }
+            Err(err) => {
+                self.file.spawns[idx] = prev;
+                Err(err)
+            }
+        }
+    }
+
+    pub fn undo(&mut self) -> io::Result<Option<Range>> {
+        let Some(entry) = self.history.pop() else {
+            return Ok(None);
+        };
+        match entry {
+            UndoEntry::Detail(_, plants, details, replaced) => {
+                self.file.scenery.truncate(plants);
+                self.file.decorations.truncate(details);
+                for (i, name) in replaced {
+                    self.file.scenery[i].name = name;
+                }
+            }
+            UndoEntry::Tile(i, old) => set_tile(&mut self.file, i, old),
+            UndoEntry::Group(i, _) => self.file.solids.truncate(i),
+            UndoEntry::Transform(old) => {
+                for (i, part) in old {
+                    self.file.solids[i] = part;
+                }
+            }
+            UndoEntry::Patch(i, old, tile) => {
+                self.file.solids[i] = old;
+                set_tile(&mut self.file, i, tile);
+            }
+            UndoEntry::Solid => {
+                self.file.solids.pop();
+            }
+            UndoEntry::Scenery => {
+                self.file.scenery.pop();
+            }
+            UndoEntry::Spawn(idx, prev) => {
+                if let Some(slot) = self.file.spawns.get_mut(idx) {
+                    *slot = prev;
+                    self.next_spawn = idx;
+                }
+            }
+        }
+        self.file.to_range(self.level).map(Some)
+    }
+
+    /// Save the validated `MapFile` atomically to `dest` and return its SHA-256 revision.
+    pub fn save_to(&self, dest: &Path) -> io::Result<[u8; 32]> {
+        self.file.validate(self.level)?;
+        let json = serde_json::to_vec_pretty(&self.file)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let rev: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&json).into();
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = dest.with_extension("map.json.tmp");
+        std::fs::write(&tmp, &json)?;
+        std::fs::rename(&tmp, dest)?;
+        Ok(rev)
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "Map: {:?}   |   Solids: {}   |   Scenery: {}   |   Spawns: {}   |   Undo: {}",
+            self.level,
+            self.file.solids.len(),
+            self.file.scenery.len(),
+            self.file.spawns.len(),
+            self.history.len()
+        )
+    }
+}
+
+/// Scenery is keyed by (level, revision). An unstamped second preview would
+/// change collision while leaving the first preview's meshes in place.
+pub fn stamp(map: &mut Range, file: &MapFile) {
+    use sha2::Digest;
+    map.4 = Some(sha2::Sha256::digest(serde_json::to_vec(file).unwrap()).into());
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Patch {
+    pub action: Option<Action>,
+    pub site: Option<Vec3>,
+    pub tile: Option<String>,
+    pub texture_index: Option<usize>,
+    pub step: Option<i8>,
+    pub material: Option<String>,
+    pub height_m: Option<f32>,
+    pub plant: Option<String>,
+    #[serde(default)]
+    pub parts: Vec<Detail>,
+}
+
+use crate::sim::{
+    Hit,
+    maps::{Decoration, DecorationMaterial, SceneryData, Shape, Texture},
+};
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Detail {
+    shape: Shape,
+    offset: [f32; 3],
+    size: [f32; 3],
+    color: u32,
+    texture: Option<Texture>,
+    #[serde(default)]
+    yaw_deg: f32,
+}
+
+fn detail(
+    shape: Shape,
+    center: Vec3,
+    size: [f32; 3],
+    color: u32,
+    texture: Option<Texture>,
+    rotation: Quat,
+) -> Decoration {
+    Decoration {
+        shape,
+        pos: center.to_array(),
+        size,
+        rot: rotation.to_array(),
+        texture_repeats: None,
+        sway: None,
+        material: DecorationMaterial {
+            color,
+            texture,
+            roughness: 0.87,
+            metallic: 0.,
+            opacity: None,
+            emissive: None,
+        },
+    }
+}
+
+impl EditorSession {
+    pub fn paint(&mut self, hit: Hit, edit: Patch, map: &Range) -> Result<Range, String> {
+        if edit.material.is_some()
+            || edit.height_m.is_some()
+            || (edit.plant.is_some() && !edit.parts.is_empty())
+        {
+            return Err("Choose one edit at a time".into());
+        }
+        let mut plants = Vec::new();
+        let mut details = Vec::new();
+        let mut replaced = Vec::new();
+        if let Some(kind) = edit.plant {
+            if matches!(kind.as_str(), "leaves" | "lower_branches" | "wide_branches") {
+                if hit.name != "trunk" {
+                    return Err("Pin a tree trunk for more leaves".into());
+                }
+                let tree = map.0.get(hit.surface).ok_or("Pin a tree trunk")?;
+                let base = tree.pose.translation - Vec3::Y * tree.size.y * 0.5;
+                let tree = self
+                    .file
+                    .scenery
+                    .iter()
+                    .filter(|s| matches!(s.name.as_str(), "fir" | "pine" | "birch"))
+                    .filter(|s| (Vec3::from_array(s.pos) - base).xz().length() < 0.8)
+                    .min_by(|a, b| {
+                        Vec3::from_array(a.pos)
+                            .distance_squared(base)
+                            .total_cmp(&Vec3::from_array(b.pos).distance_squared(base))
+                    })
+                    .ok_or("Select a planted tree trunk")?;
+                let count = self
+                    .file
+                    .scenery
+                    .iter()
+                    .filter(|s| {
+                        matches!(s.name.as_str(), "fir_boughs" | "birch_leaves")
+                            && s.pos == tree.pos
+                    })
+                    .count();
+                if count >= 3 {
+                    return Err("This tree has three extra layers. Undo one first.".into());
+                }
+                let scale = match kind.as_str() {
+                    "lower_branches" => vec3(1.48, 0.54, 1.31),
+                    "wide_branches" => vec3(1.75, 0.86, 1.55),
+                    _ => vec3(1.29, 0.80, 1.17),
+                };
+                let original = if tree.name == "pine" {
+                    vec3(1.15, 1.25, 1.15)
+                } else {
+                    Vec3::ONE
+                };
+                plants.push(SceneryData {
+                    name: if tree.name == "birch" {
+                        "birch_leaves"
+                    } else {
+                        "fir_boughs"
+                    }
+                    .into(),
+                    pos: tree.pos,
+                    rot: (Quat::from_array(tree.rot)
+                        * Quat::from_rotation_y(1.97 + count as f32 * 2.4))
+                    .to_array(),
+                    scale: (Vec3::from_array(tree.scale) * scale * original).to_array(),
+                });
+            } else {
+                if !matches!(
+                    kind.as_str(),
+                    "grass" | "tall_grass" | "fern" | "ground_cover" | "shrub" | "bush" | "hedge"
+                ) || hit.normal.y < 0.7
+                    || !matches!(hit.name, "ground" | "lawn" | "bank" | "grass" | "terrain")
+                {
+                    return Err("Pin a patch of soil or lawn for planting".into());
+                }
+                let radius = 1.5;
+                if matches!(
+                    kind.as_str(),
+                    "grass" | "tall_grass" | "fern" | "ground_cover"
+                ) {
+                    for (i, p) in self.file.scenery.iter().enumerate() {
+                        if matches!(
+                            p.name.as_str(),
+                            "grass" | "tall_grass" | "fern" | "ground_cover"
+                        ) && Vec3::from_array(p.pos).distance(hit.point) < radius
+                            && p.name != kind
+                        {
+                            replaced.push((i, p.name.clone()));
+                        }
+                    }
+                }
+                if replaced.is_empty() {
+                    let n = if matches!(kind.as_str(), "bush" | "shrub" | "hedge") {
+                        1
+                    } else {
+                        12
+                    };
+                    for j in 0..n {
+                        let a = (self.file.scenery.len() + j) as f32 * 2.4;
+                        let pos = hit.point
+                            + vec3(a.sin(), 0., a.cos()) * radius * (j as f32 / n as f32).sqrt();
+                        let Some(site) = map.ray(pos + Vec3::Y * 0.6, Vec3::NEG_Y, 1.2) else {
+                            continue;
+                        };
+                        if site.name != hit.name || site.normal.y < 0.7 {
+                            continue;
+                        }
+                        plants.push(SceneryData {
+                            name: kind.clone(),
+                            pos: site.point.to_array(),
+                            rot: Quat::from_rotation_y(a).to_array(),
+                            scale: [1.; 3],
+                        });
+                    }
+                }
+                for &(i, _) in &replaced {
+                    self.file.scenery[i].name = kind.clone();
+                }
+            }
+        } else {
+            if edit.parts.len() > 10 {
+                return Err("At most 10 parts per preview".into());
+            }
+            for d in edit.parts {
+                let offset = Vec3::from_array(d.offset);
+                if offset.length() > 8. || d.size.iter().any(|v| *v > 8.) {
+                    return Err("Keep details within 8 m of the pin".into());
+                }
+                details.push(detail(
+                    d.shape,
+                    hit.point + offset,
+                    d.size,
+                    d.color,
+                    d.texture,
+                    Quat::from_rotation_y(d.yaw_deg.to_radians()),
+                ));
+            }
+        }
+        if replaced.is_empty() && plants.is_empty() && details.is_empty() {
+            return Err("No suitable surface".into());
+        }
+        self.history.push(UndoEntry::Detail(
+            hit.point,
+            self.file.scenery.len(),
+            self.file.decorations.len(),
+            replaced,
+        ));
+        self.file.scenery.extend(plants);
+        self.file.decorations.extend(details);
+        match self.file.to_range(self.level) {
+            Ok(mut built) => {
+                stamp(&mut built, &self.file);
+                Ok(built)
+            }
+            Err(e) => {
+                let _ = self.undo();
+                Err(e.to_string())
+            }
+        }
+    }
+}
+
+fn material_color(material: &str) -> Result<u32, String> {
+    Ok(match material {
+        "brick" => 0x8f4a35,
+        "concrete" => 0x909090,
+        "wood" => 0x6a4a32,
+        "metal" => 0x42484a,
+        "stone" => 0x999890,
+        _ => return Err("Use brick, concrete, wood, metal or stone".into()),
+    })
+}
+
+pub fn editable(s: &SolidData) -> bool {
+    !s.collision_only
+        && matches!(
+            s.name.as_str(),
+            "wall"
+                | "brick"
+                | "concrete"
+                | "wood"
+                | "metal"
+                | "stone"
+                | "partition"
+                | "facade"
+                | "stucco"
+        )
+}
+
+impl EditorSession {
+    pub fn patch(
+        &mut self,
+        i: usize,
+        patch: Patch,
+        player: &Player,
+        current: &Range,
+    ) -> Result<Range, String> {
+        let old = self
+            .file
+            .solids
+            .get(i)
+            .filter(|s| editable(s))
+            .ok_or("Aim at a visible wall")?
+            .clone();
+        let mut new = old.clone();
+        let reset_tile = patch.material.is_some() && self.file.surface_tiles.contains_key(&i);
+        if let Some(material) = patch.material {
+            new.color = material_color(&material)?;
+            new.name = material;
+        }
+        if let Some(h) = patch.height_m {
+            if !(0.25..=12.).contains(&h) || (Quat::from_array(old.rot) * Vec3::Y).y < 0.9999 {
+                return Err("Use an upright wall and a height of 0.25 to 12 m".into());
+            }
+            new.pos[1] += (h - old.size[1]) * 0.5;
+            new.size[1] = h;
+        }
+        if old == new && !reset_tile {
+            return Err("No change to the selected wall".into());
+        }
+        let tile = self.file.surface_tiles.get(&i).cloned();
+        if reset_tile {
+            self.file.surface_tiles.remove(&i);
+        }
+        self.file.solids[i] = new;
+        let result = self
+            .file
+            .to_range(self.level)
+            .map_err(|e| e.to_string())
+            .and_then(|mut built| {
+                if patch.height_m.is_some() {
+                    let blocked = |feet| matches!(built.blocker(feet, 1.75), Some(crate::sim::Blocker::Solid(j,_)) if j == i);
+                    if blocked(player.feet)
+                        || self.file.spawns.iter().any(|spawn| {
+                            let [x, z] = spawn.pos;
+                            blocked(Vec3::new(
+                                x,
+                                current.surface_height(x, z).unwrap_or(0.) + 0.05,
+                                z,
+                            ))
+                        })
+                    {
+                        return Err("That would block the player or a spawn".into());
+                    }
+                }
+                stamp(&mut built, &self.file);
+                Ok(built)
+            });
+        if result.is_ok() {
+            self.history.push(UndoEntry::Patch(i, old, tile))
+        } else {
+            self.file.solids[i] = old;
+            set_tile(&mut self.file, i, tile);
+        }
+        result
+    }
+}
+
+/// Only the authenticated, current editor may propose an operation. The server
+/// raycasts the pin again and never trusts a client-supplied solid or file.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Request {
+    pub base: [u8; 32],
+    pub eye: Vec3,
+    pub forward: Vec3,
+    pub surface: usize,
+    pub patch: Option<String>,
+}
+
+pub fn texture_target(
+    file: &MapFile,
+    eye: Vec3,
+    index: Option<usize>,
+    hit: Option<usize>,
+) -> Result<usize, String> {
+    let id = index
+        .or(hit)
+        .ok_or("Pin a surface or select a nearby solid ID")?;
+    let solid = file
+        .solids
+        .get(id)
+        .filter(|s| s.texturable())
+        .ok_or("Select a visible static solid")?;
+    if index.is_some() && solid.distance_to(eye) > 18. {
+        return Err("Select a surface within 18 m".into());
+    }
+    Ok(id)
+}
+
+fn set_tile(file: &mut MapFile, i: usize, value: Option<String>) {
+    if let Some(t) = value {
+        file.surface_tiles.insert(i, t);
+    } else {
+        file.surface_tiles.remove(&i);
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Change {
+    updates: Vec<(usize, SolidData)>,
+    group: Option<(usize, usize, Vec<SolidData>)>,
+    tile: Option<(usize, Option<String>)>,
+    solid: Option<(usize, SolidData)>,
+    plants: usize,
+    details: usize,
+    rename: Vec<(usize, String)>,
+    grow: Vec<SceneryData>,
+    add: Vec<Decoration>,
+}
+
+impl Change {
+    fn capture(file: &MapFile, entry: &UndoEntry, reverse: bool) -> Result<Self, String> {
+        let mut out = Self {
+            updates: vec![],
+            group: None,
+            tile: None,
+            solid: None,
+            plants: file.scenery.len(),
+            details: file.decorations.len(),
+            rename: vec![],
+            grow: vec![],
+            add: vec![],
+        };
+        match entry {
+            UndoEntry::Tile(i, _) => out.tile = Some((*i, file.surface_tiles.get(i).cloned())),
+            UndoEntry::Group(i, n) => {
+                out.group = Some((*i, if reverse { *n } else { 0 }, file.solids[*i..].to_vec()))
+            }
+            UndoEntry::Transform(old) => {
+                out.updates = old
+                    .iter()
+                    .map(|(i, _)| (*i, file.solids[*i].clone()))
+                    .collect()
+            }
+            UndoEntry::Patch(i, ..) => {
+                out.solid = Some((*i, file.solids[*i].clone()));
+                out.tile = Some((*i, file.surface_tiles.get(i).cloned()));
+            }
+            UndoEntry::Detail(_, plants, details, replaced) => {
+                out.plants = *plants;
+                out.details = *details;
+                out.rename = replaced
+                    .iter()
+                    .map(|(i, _)| (*i, file.scenery[*i].name.clone()))
+                    .collect();
+                out.grow = file.scenery[*plants..].to_vec();
+                out.add = file.decorations[*details..].to_vec();
+            }
+            _ => return Err("Unsupported multiplayer edit".into()),
+        }
+        Ok(out)
+    }
+}
+
+pub(super) fn preserve(before: &Range, after: &mut Range) {
+    after.set_door_states(&before.door_states());
+    after.set_pane_states(&before.pane_states());
+    after.set_spin_states(&before.spin_states().states);
+    after.2 = before.2;
+}
+
+#[cfg(feature = "client")]
+pub(super) fn receive(
+    file: &mut MapFile,
+    level: Level,
+    revision: [u8; 32],
+    data: &[u8],
+) -> io::Result<Range> {
+    let change: Change = serde_json::from_slice(data)?;
+    let world = change.install(file, level)?;
+    if world.4 != Some(revision) {
+        return Err(io::Error::other("Map edit out of sync. Rejoin to refresh."));
+    }
+    Ok(world)
+}
+
+impl Change {
+    fn install(self, file: &mut MapFile, level: Level) -> io::Result<Range> {
+        let change = self;
+        let bad = || io::Error::other("Map edit out of sync. Rejoin to refresh.");
+        if let Some((i, t)) = change.tile {
+            set_tile(file, i, t);
+        }
+        if let Some((i, remove, put)) = change.group {
+            if i.saturating_add(remove) > file.solids.len() {
+                return Err(bad());
+            }
+            file.solids.splice(i..i + remove, put);
+        }
+        for (i, s) in change.updates {
+            *file.solids.get_mut(i).ok_or_else(bad)? = s;
+        }
+        if let Some((i, solid)) = change.solid {
+            *file.solids.get_mut(i).ok_or_else(bad)? = solid;
+        }
+        file.scenery.truncate(change.plants);
+        file.decorations.truncate(change.details);
+        for (i, name) in change.rename {
+            file.scenery.get_mut(i).ok_or_else(bad)?.name = name;
+        }
+        file.scenery.extend(change.grow);
+        file.decorations.extend(change.add);
+        let mut world = file.to_range(level)?;
+        stamp(&mut world, file);
+        Ok(world)
+    }
+}
+
+#[derive(Clone)]
+struct Step {
+    surface: usize,
+    entry: UndoEntry,
+    after: Change,
+}
+
+#[derive(Default)]
+pub struct Timeline {
+    past: Vec<Step>,
+    future: Vec<Step>,
+}
+enum Transition {
+    New,
+    Back,
+    Forward,
+}
+impl Timeline {
+    // Work in a private map until all validation, player checks and wire limits pass.
+    fn stage(
+        &self,
+        s: &mut EditorSession,
+        world: &Range,
+        player: &Player,
+        req: &Request,
+    ) -> Result<(Range, Step, Transition), String> {
+        let patch: Option<Patch> = req
+            .patch
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let step = patch.as_ref().and_then(|p| p.step);
+        if step == Some(1) {
+            let next = self.future.last().ok_or("Nothing to redo")?.clone();
+            let built = next
+                .after
+                .clone()
+                .install(&mut s.file, s.level)
+                .map_err(|e| e.to_string())?;
+            return Ok((built, next, Transition::Forward));
+        }
+        if patch.is_none() || step == Some(-1) {
+            let prev = self.past.last().ok_or("Nothing to undo")?.clone();
+            if patch.is_none()
+                && (prev.surface != req.surface
+                    || matches!(&prev.entry,UndoEntry::Detail(point,..) if !world.ray(req.eye,req.forward,250.).is_some_and(|h|h.point.distance(*point)<0.05)))
+            {
+                return Err("The latest edit belongs to another pin.".into());
+            }
+            s.history.push(prev.entry.clone());
+            let mut built = s
+                .undo()
+                .map_err(|e| e.to_string())?
+                .ok_or("Nothing to undo")?;
+            stamp(&mut built, &s.file);
+            return Ok((built, prev, Transition::Back));
+        }
+        let patch = patch.unwrap();
+        let built = if let Some(action) = patch.action {
+            let site = patch.site.ok_or("Preview the site first")?;
+            let plan = s.plan(world, req.eye, req.forward, &action, Some(site))?;
+            if plan.site.distance(site) > 0.01 {
+                return Err("Object moved. Preview again.".into());
+            }
+            if plan.indices.is_empty() {
+                s.history
+                    .push(UndoEntry::Group(plan.start, plan.parts.len()));
+                s.file.solids.extend(plan.parts);
+            } else {
+                let old = plan
+                    .indices
+                    .into_iter()
+                    .zip(plan.parts)
+                    .map(|(i, part)| (i, std::mem::replace(&mut s.file.solids[i], part)))
+                    .collect();
+                s.history.push(UndoEntry::Transform(old));
+            }
+            s.file.to_range(s.level).map_err(|e| e.to_string())?
+        } else if let Some(tile) = patch.tile {
+            let hit = world
+                .ray(req.eye, req.forward, 250.)
+                .filter(|h| h.surface == req.surface)
+                .map(|h| h.surface);
+            let id = texture_target(&s.file, req.eye, patch.texture_index, hit)?;
+            let old = s.file.surface_tiles.insert(id, tile);
+            s.history.push(UndoEntry::Tile(id, old));
+            s.file.to_range(s.level).map_err(|e| e.to_string())?
+        } else {
+            let hit = world
+                .ray(req.eye, req.forward, 250.)
+                .filter(|h| h.surface == req.surface)
+                .ok_or("Surface changed. Pin again.")?;
+            if patch.plant.is_some() || !patch.parts.is_empty() {
+                s.paint(hit, patch, world)?
+            } else {
+                s.patch(hit.surface, patch, player, world)?
+            }
+        };
+        let entry = s.history.pop().ok_or("No change")?;
+        let after = Change::capture(&s.file, &entry, false)?;
+        Ok((
+            built,
+            Step {
+                surface: req.surface,
+                entry,
+                after,
+            },
+            Transition::New,
+        ))
+    }
+    fn commit(&mut self, step: Step, transition: Transition) {
+        match transition {
+            Transition::Back => {
+                self.past.pop();
+                self.future.push(step);
+                return;
+            }
+            Transition::Forward => {
+                self.future.pop();
+            }
+            Transition::New => self.future.clear(),
+        }
+        if self.past.len() >= 64 {
+            self.past.remove(0);
+        }
+        self.past.push(step);
+    }
+}
+
+#[derive(Default)]
+pub struct Live {
+    pub owner: Option<u64>,
+    timeline: Timeline,
+    last: Option<std::time::Instant>,
+}
+impl Live {
+    pub fn toggle(&mut self, admin: bool, id: u64, command: &str) -> Result<String, String> {
+        if !admin {
+            return Err("Only server admins can enable map editing.".into());
+        }
+        match command {
+            "/edit on" | "/edit" if self.owner.is_none() => {
+                self.owner = Some(id);
+                Ok("enabled live editing (F7). Changes last until the map reloads".into())
+            }
+            "/edit off" | "/edit" if self.owner == Some(id) || command == "/edit off" => {
+                *self = Self::default();
+                Ok("disabled live editing".into())
+            }
+            "/edit on" | "/edit" => Err("An admin is already editing.".into()),
+            _ => Err("Use /edit on or /edit off.".into()),
+        }
+    }
+
+    pub(super) fn apply(
+        &mut self,
+        req: Request,
+        world: &mut Range,
+        revision: &mut [u8; 32],
+        bytes: &mut std::sync::Arc<[u8]>,
+        player: &Player,
+        occupants: impl Iterator<Item = Vec3>,
+    ) -> Result<Vec<u8>, String> {
+        if req.base != *revision {
+            return Err("Stale pin. Select again.".into());
+        }
+        if self
+            .last
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(300))
+        {
+            return Err("Please wait a moment between edits.".into());
+        }
+        self.last = Some(std::time::Instant::now());
+        if !req.eye.is_finite()
+            || !req.forward.is_normalized()
+            || req.eye.distance(player.feet) > 4.
+        {
+            return Err("Stand near the pin's original viewpoint.".into());
+        }
+
+        let file = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let mut s = EditorSession::from_map_file(world.3, PathBuf::new(), file)
+            .map_err(|e| e.to_string())?;
+        let (mut built, step, transition) = self.timeline.stage(&mut s, world, player, &req)?;
+        let change = if matches!(transition, Transition::Back) {
+            Change::capture(&s.file, &step.entry, true)?
+        } else {
+            step.after.clone()
+        };
+        let affected = if let Some((i, _, parts)) = &change.group {
+            *i..*i + parts.len()
+        } else if let Some((i, _)) = &change.solid {
+            *i..*i + 1
+        } else {
+            0..0
+        };
+        if (!affected.is_empty() || !change.updates.is_empty()) && occupants.chain(std::iter::once(player.feet)).any(
+            |p|matches!(built.blocker(p,1.75),Some(crate::sim::Blocker::Solid(j,_)) if affected.contains(&j)||change.updates.iter().any(|(i,_)|*i==j))
+        ){return Err("That would block a player.".into())}
+        let data = serde_json::to_vec(&change).map_err(|e| e.to_string())?;
+        let layout = serde_json::to_vec(&s.file).map_err(|e| e.to_string())?;
+        if data.len() > 30000 || layout.len() > super::map_join::MAX_BYTES {
+            return Err("Edit exceeds map transfer limit".into());
+        }
+        use sha2::Digest;
+        let next: [u8; 32] = sha2::Sha256::digest(&layout).into();
+        if next == *revision {
+            return Err("No change".into());
+        }
+        self.timeline.commit(step, transition);
+        *revision = next;
+        *bytes = layout.into();
+        built.4 = Some(*revision);
+        preserve(world, &mut built);
+        *world = built;
+        Ok(data)
+    }
+}
+
+impl Live {
+    #[allow(clippy::too_many_arguments)]
+    pub fn offline(
+        &mut self,
+        session: &mut EditorSession,
+        world: &mut Range,
+        player: &Player,
+        eye: Vec3,
+        dir: Vec3,
+        surface: usize,
+        edit: Option<Patch>,
+    ) -> Result<(), String> {
+        let mut bytes = serde_json::to_vec(&session.file)
+            .map_err(|e| e.to_string())?
+            .into();
+        let mut revision = world.4.unwrap_or_default();
+        let request = Request {
+            base: revision,
+            eye,
+            forward: dir,
+            surface,
+            patch: edit
+                .map(|p| serde_json::to_string(&p))
+                .transpose()
+                .map_err(|e| e.to_string())?,
+        };
+        self.last = None;
+        self.apply(
+            request,
+            world,
+            &mut revision,
+            &mut bytes,
+            player,
+            std::iter::empty(),
+        )?;
+        // F6's separate append-only undo stack cannot safely pop a group from F7.
+        session.history.clear();
+        session.file = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}

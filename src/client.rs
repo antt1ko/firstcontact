@@ -1197,7 +1197,7 @@ fn launch(
                 theater::setup,
                 watch::setup,
                 frag::setup,
-                level_editor::setup,
+                (level_editor::setup, level_editor::design::setup),
                 kit::setup_bands,
                 iff::setup,
                 freeze::setup,
@@ -1213,6 +1213,7 @@ fn launch(
                 feedback::edit,
                 browser::browse,
                 main_menu::update,
+                level_editor::design::update,
                 input,
                 scene::scenery,
             )
@@ -1591,6 +1592,20 @@ fn input(
             && !prefs.open
             && !c.feedback,
     );
+    if overlays.2.designing {
+        release_cursor(&mut cursor);
+        c.active = false;
+        c.fire = false;
+        c.held = false;
+        c.reload = false;
+        c.jump = false;
+        c.aim.block();
+        c.movement = Vec2::ZERO;
+        c.peek = 0;
+        p.jog = false;
+        keyboard.clear();
+        return;
+    }
     if c.feedback {
         c.aim.block();
         keyboard.clear();
