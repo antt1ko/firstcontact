@@ -23,8 +23,8 @@ game and a loopback bridge. Only one bridge should run per OS user.
 | Bring back the last pin | Shift+F7 while the revision still matches |
 | Confirm a pending site, move or texture | Enter with an empty prompt |
 | Cancel a proposal | Esc |
-| Undo across pins | Cmd+Z or Ctrl+Z |
-| Redo | Cmd+Shift+Z or Ctrl+Shift+Z |
+| Undo across pins | Shift+Up |
+| Redo | Shift+Down |
 | Save offline | F6 and Save .map.json. This writes the map in this checkout. |
 
 While F7 is open, typing takes priority over game shortcuts, including K for

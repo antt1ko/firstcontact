@@ -310,7 +310,7 @@ impl Studio {
                 .offline(s, map, player, eye, dir, surface, edit)?;
             self.recording = Some((step, label));
             self.finish(map, s);
-            self.status = "Unsaved / Ctrl+Z undo / Ctrl+Shift+Z redo / F6 save".into();
+            self.status = "Unsaved / F6 tools to save".into();
         }
         self.ticket += 1;
         self.brief.clear();
@@ -483,6 +483,27 @@ pub(in super::super) fn restore_keyboard(
     }
 }
 
+fn history_step(keys: &ButtonInput<KeyCode>) -> Option<i8> {
+    use KeyCode::*;
+    if !keys.any_pressed([ShiftLeft, ShiftRight])
+        || keys.any_pressed([
+            ControlLeft,
+            ControlRight,
+            SuperLeft,
+            SuperRight,
+            AltLeft,
+            AltRight,
+        ])
+    {
+        return None;
+    }
+    match (keys.just_pressed(ArrowUp), keys.just_pressed(ArrowDown)) {
+        (true, false) => Some(-1),
+        (false, true) => Some(1),
+        _ => None,
+    }
+}
+
 const WAITING: &str = "Waiting for agent  /  F7 cancels";
 
 pub(in super::super) fn setup(mut commands: Commands) {
@@ -633,7 +654,7 @@ pub(in super::super) fn update(
             if let Some(s) = editor.session.as_ref() {
                 studio.finish(&map, s);
             }
-            studio.status = "Live / Ctrl+Z undo / Ctrl+Shift+Z redo".into();
+            studio.status = "Live / Edit applied".into();
             request = id.map(|id| Request {
                 id,
                 op: "inspect".into(),
@@ -820,7 +841,9 @@ pub(in super::super) fn update(
     if pin || reviewing || studio.pending.is_some() {
         typing.clear()
     } else {
-        for event in typing.read().filter(|e| e.state.is_pressed() && !shortcut) {
+        for event in typing.read().filter(|e| {
+            e.state.is_pressed() && !shortcut && !matches!(e.key_code, ArrowUp | ArrowDown)
+        }) {
             if event.key_code == Backspace {
                 studio.line.pop();
             } else if let Some(t) = &event.text {
@@ -836,12 +859,7 @@ pub(in super::super) fn update(
             if let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
                 append_text(&mut studio.line, &text);
             }
-        } else if shortcut && keys.just_pressed(KeyZ) {
-            let step = if keys.pressed(ShiftLeft) || keys.pressed(ShiftRight) {
-                1
-            } else {
-                -1
-            };
+        } else if let Some(step) = history_step(&keys) {
             if let Err(e) = studio.submit(
                 link.as_deref_mut(),
                 s,
@@ -1117,7 +1135,7 @@ pub(in super::super) fn update(
             3 => studio.status.clone(),
             5 if !studio.log.is_empty() => {
                 let mut text = format!(
-                    "HISTORY  {} / {}   Ctrl+Z   Ctrl+Shift+Z",
+                    "HISTORY {}/{}   Shift+Up undo   Shift+Down redo",
                     studio.cursor,
                     studio.log.len()
                 );
@@ -1140,7 +1158,7 @@ pub(in super::super) fn update(
             #[cfg(target_os = "macos")]
             5 => "Right Cmd or Option / Ctrl+D field / Cmd+V paste".into(),
             #[cfg(not(target_os = "macos"))]
-            5 => "Ctrl+V paste  /  Ctrl+Z undo  /  Ctrl+Shift+Z redo".into(),
+            5 => "Ctrl+V paste".into(),
             _ if !studio.profiles.is_empty() => {
                 "Ctrl/Cmd+P profile  /  Sends pose + vicinity".into()
             }
@@ -1157,6 +1175,31 @@ pub(in super::super) fn update(
 mod tests {
     use super::*;
     use crate::sim::Level;
+
+    #[test]
+    fn history_moves_once_per_shift_arrow_and_ignores_text_undo() {
+        use KeyCode::*;
+        for (shift, key, expected) in [(ShiftLeft, ArrowUp, -1), (ShiftRight, ArrowDown, 1)] {
+            let mut keys = ButtonInput::default();
+            keys.press(key);
+            assert_eq!(history_step(&keys), None);
+            keys.reset_all();
+            keys.press(shift);
+            keys.press(key);
+            assert_eq!(history_step(&keys), Some(expected));
+            keys.clear();
+            assert_eq!(history_step(&keys), None);
+        }
+        for modifier in [ControlLeft, SuperRight] {
+            let mut keys = ButtonInput::default();
+            keys.press(modifier);
+            keys.press(KeyZ);
+            assert_eq!(history_step(&keys), None);
+            keys.press(ShiftRight);
+            keys.press(ArrowUp);
+            assert_eq!(history_step(&keys), None);
+        }
+    }
 
     #[test]
     fn design_keyboard_consumes_shortcuts_and_restores_held_modifiers() {
