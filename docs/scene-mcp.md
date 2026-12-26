@@ -93,8 +93,10 @@ separately to save an offline map to disk.
    or press Enter in F7. Esc cancels. Always use the newest selection and
    refresh IDs after changes.
 5. Read `timeline.steps` and `timeline.cursor` from `inspect_selection`.
-   The cursor counts applied edits. Call `step_history` with `undo` or
-   `redo` to move one step.
+   The cursor counts applied edits. F7 stacks them newest first above
+   `00 Starting point`, the state before the oldest retained edit. Undo pops
+   the top edit into redo. A new edit clears redo. Call `step_history` with
+   `undo` or `redo` to move one step.
 
 For example, if inspection identifies solids 17 and 23 as the relevant
 pieces, move them together half a metre left relative to the camera. Replace

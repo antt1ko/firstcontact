@@ -483,6 +483,33 @@ pub(in super::super) fn restore_keyboard(
     }
 }
 
+fn history_text(log: &[String], cursor: usize) -> String {
+    let mut text = format!(
+        "HISTORY   Shift+Up undo ({cursor})   Shift+Down redo ({})",
+        log.len() - cursor
+    );
+    for (i, label) in log[..cursor].iter().enumerate().rev().take(5) {
+        let marker = if i + 1 == cursor { ">" } else { " " };
+        text.push_str(&format!("\n{marker} {:02}  {label}", i + 1));
+    }
+    if cursor > 5 {
+        text.push_str(&format!("\n     ... {} earlier", cursor - 5));
+    }
+    // Step zero is the state before the oldest retained edit, not an undoable edit.
+    text.push_str(if cursor == 0 {
+        "\n> 00  Starting point"
+    } else {
+        "\n  00  Starting point"
+    });
+    if log.is_empty() {
+        #[cfg(target_os = "macos")]
+        text.push_str("\nRight Cmd or Option / Ctrl+D field / Cmd+V paste");
+        #[cfg(not(target_os = "macos"))]
+        text.push_str("\nCtrl+V paste");
+    }
+    text
+}
+
 fn history_step(keys: &ButtonInput<KeyCode>) -> Option<i8> {
     use KeyCode::*;
     if !keys.any_pressed([ShiftLeft, ShiftRight])
@@ -1133,32 +1160,7 @@ pub(in super::super) fn update(
             2 if studio.hit.is_some_and(|h| h.name == "trunk") => "More leaves".into(),
             2 => "Describe a change here...".into(),
             3 => studio.status.clone(),
-            5 if !studio.log.is_empty() => {
-                let mut text = format!(
-                    "HISTORY {}/{}   Shift+Up undo   Shift+Down redo",
-                    studio.cursor,
-                    studio.log.len()
-                );
-                let start = studio
-                    .cursor
-                    .saturating_sub(3)
-                    .min(studio.log.len().saturating_sub(5));
-                for (i, label) in studio.log.iter().enumerate().skip(start).take(5) {
-                    let marker = if i + 1 == studio.cursor {
-                        ">"
-                    } else if i >= studio.cursor {
-                        "+"
-                    } else {
-                        " "
-                    };
-                    text.push_str(&format!("\n{marker} {:02}  {label}", i + 1));
-                }
-                text
-            }
-            #[cfg(target_os = "macos")]
-            5 => "Right Cmd or Option / Ctrl+D field / Cmd+V paste".into(),
-            #[cfg(not(target_os = "macos"))]
-            5 => "Ctrl+V paste".into(),
+            5 => history_text(&studio.log, studio.cursor),
             _ if !studio.profiles.is_empty() => {
                 "Ctrl/Cmd+P profile  /  Sends pose + vicinity".into()
             }
@@ -1175,6 +1177,23 @@ pub(in super::super) fn update(
 mod tests {
     use super::*;
     use crate::sim::Level;
+
+    #[test]
+    fn history_shows_the_applied_stack_newest_first_and_keeps_the_start() {
+        assert!(history_text(&[], 0).contains("> 00  Starting point"));
+        let edits = vec!["Paint".to_string(), "Resize".to_string()];
+        assert!(
+            history_text(&edits, 2).ends_with("> 02  Resize\n  01  Paint\n  00  Starting point")
+        );
+        let undo = history_text(&edits, 1);
+        assert!(undo.contains("redo (1)"));
+        assert!(!undo.contains("Resize"));
+        assert!(undo.ends_with("> 01  Paint\n  00  Starting point"));
+        assert!(history_text(&edits, 0).ends_with("redo (2)\n> 00  Starting point"));
+        let long = history_text(&vec!["Change".into(); 10], 10);
+        assert!(long.contains("> 10  Change"));
+        assert!(long.ends_with("... 5 earlier\n  00  Starting point"));
+    }
 
     #[test]
     fn history_moves_once_per_shift_arrow_and_ignores_text_undo() {
