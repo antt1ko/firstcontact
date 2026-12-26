@@ -775,6 +775,9 @@ fn view(map: &Range, player: &Player, origin: Vec3, dir: Vec3, hit: Option<Hit>)
                 "forward":dir.to_array(),"hit":hit.map(|h|json!({"point":h.point.to_array(),"normal":h.normal.to_array(),"surface":h.name,"distance_m":origin.distance(h.point)}))})
 }
 
+type SaveFilter = (With<SaveMap>, Without<Dock>, Without<AgentSpinner>);
+type SpinnerFilter = (With<AgentSpinner>, Without<Dock>);
+
 #[allow(clippy::too_many_arguments)]
 pub(in super::super) fn update(
     mut studio: Local<Studio>,
@@ -794,12 +797,9 @@ pub(in super::super) fn update(
     keys: Res<ButtonInput<KeyCode>>,
     mut typing: MessageReader<KeyboardInput>,
     mut dock: Single<&mut Node, With<Dock>>,
-    mut save: Single<
-        (Ref<Interaction>, &mut Node, &mut BackgroundColor),
-        (With<SaveMap>, Without<Dock>, Without<AgentSpinner>),
-    >,
+    mut save: Single<(Ref<Interaction>, &mut Node, &mut BackgroundColor), SaveFilter>,
     mut labels: Query<(&Label, &mut Text)>,
-    mut spinner: Single<(&mut Node, &mut UiTransform), (With<AgentSpinner>, Without<Dock>)>,
+    mut spinner: Single<(&mut Node, &mut UiTransform), SpinnerFilter>,
     time: Res<Time<Real>>,
 ) {
     use KeyCode::*;

@@ -3599,7 +3599,7 @@ fn half_mesh(source: crate::sim::maps::Primitive, face: crate::sim::maps::FaceAx
     let tangent = axis.any_orthonormal_vector();
     let bitangent = axis.cross(tangent);
     let indices: Vec<_> = mesh.indices().unwrap().iter().collect();
-    for tri in indices.chunks_exact(3) {
+    for tri in indices.as_chunks::<3>().0 {
         let mut polygon = Vec::with_capacity(4);
         for k in 0..3 {
             let i = tri[k];
@@ -3673,7 +3673,9 @@ fn flat_cuts_keep_the_opposite_curve_and_close_the_face() {
             assert!(points.iter().any(|p| depth(p) < -0.49));
             let mut area = 0.;
             for tri in points
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .filter(|tri| tri.iter().all(|p| depth(p).abs() < 1e-5))
             {
                 let a = Vec3::from(tri[0]);

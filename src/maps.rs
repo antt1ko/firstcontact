@@ -1343,7 +1343,10 @@ impl MapFile {
         fn bounded(value: f32, min: f32, max: f32) -> bool {
             value.is_finite() && (min..=max).contains(&value)
         }
-        if self.decorations.len() > MAX_DECORATIONS || self.models.len() > 4096 || self.lights.len() > 24 {
+        if self.decorations.len() > MAX_DECORATIONS
+            || self.models.len() > 4096
+            || self.lights.len() > 24
+        {
             return Err(invalid(
                 "map exceeds decoration, model, or light count limit",
             ));
