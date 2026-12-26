@@ -126,7 +126,7 @@ and timber colours are procedural, with baked ambient occlusion.
 
 ## Creek and timber footsteps
 
-The four splash steps use filtered noise and bubble sounds synthesized by `scripts/make-country-steps.py`. The four `boards*.ogg` footsteps are original Foley generated with OpenAI Sound for First Contact. Each combines separate boot and sole contacts on wooden floorboards, edited, filtered and levelled for individual footfalls. No third-party recordings were used.
+The four splash steps and the two `plunge*.ogg` jump landings use filtered noise and bubble sounds synthesized by `scripts/make-country-steps.py`. The four `boards*.ogg` footsteps are original Foley generated with OpenAI Sound for First Contact. Each combines separate boot and sole contacts on wooden floorboards, edited, filtered and levelled for individual footfalls. No third-party recordings were used.
 
 ## Temple and Waldau footsteps
 
