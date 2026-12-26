@@ -185,6 +185,30 @@ fn finger_weights(look: Look, progress: f32) -> [f32; 6] {
     ]
 }
 
+/// Where the glove sits round the bolt knob: just behind and under it, so
+/// the closed fingers hold it as they hold the pistol grip.
+const KNOB_HOLD: Vec3 = Vec3::new(0.004, -0.006, 0.012);
+
+/// The trigger hand through the M24's bolt cycle `t` (#853). It leaves the
+/// grip as the cycle starts and reaches the knob as the handle lifts. It
+/// rides the knob up, back, home and down, then returns to the grip before
+/// the next shot can be fired.
+fn bolt_hand(grip: Transform, t: f32) -> Transform {
+    let ease = |a: f32, b: f32| {
+        let x = ((t - a) / (b - a)).clamp(0., 1.);
+        x * x * (3. - 2. * x)
+    };
+    let reach = ease(0., 0.06) * (1. - ease(0.7, 0.86));
+    let knob = super::rifle_models::bolt_knob(t) + KNOB_HOLD;
+    // Turn the wrist a little toward the knob on the right.
+    let turned = grip.rotation * Quat::from_rotation_z(-0.35);
+    Transform {
+        translation: grip.translation.lerp(knob, reach),
+        rotation: grip.rotation.slerp(turned, reach),
+        scale: grip.scale,
+    }
+}
+
 pub fn animate(
     watch: Res<watch::Watch>,
     killcam: Res<super::killcam::Killcam>,
@@ -209,6 +233,11 @@ pub fn animate(
         Look::Heavy => GRIP + vec3(0.021, -0.026, 0.),
         _ => GRIP,
     });
+    // Between M24 shots the trigger hand works the bolt (#853).
+    let grip = match super::rifle_models::cycle(p, fixed.overstep_fraction()) {
+        Some(t) if look == Look::Bolt => bolt_hand(grip, t),
+        _ => grip,
+    };
     let progress = if replay.is_some() {
         injury::reload_progress(p.reload)
     } else {
@@ -1531,6 +1560,55 @@ mod tests {
             assert!(samples > 0, "missing eyelid surface");
             assert!(light / samples as f32 > 0.7, "visor shadow on exposed skin");
         }
+    }
+
+    #[test]
+    fn the_trigger_hand_works_the_m24_bolt_between_shots_and_returns_to_the_grip() {
+        use super::super::rifle_models::bolt_knob;
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<watch::Watch>()
+            .init_resource::<super::super::killcam::Killcam>()
+            .init_resource::<Controls>()
+            .init_resource::<Player>()
+            .add_systems(Update, animate);
+        let hand = app
+            .world_mut()
+            .spawn((ViewPart::Grip, Transform::default()))
+            .id();
+        let at = |app: &mut App, t: Option<f32>| {
+            let mut player = app.world_mut().resource_mut::<Player>();
+            player.rifle = RifleVariant::SniperBolt;
+            player.slot = crate::sim::WeaponSlot::Rifle;
+            player.cooldown =
+                t.map_or(0., |t| (1. - t) * RifleVariant::SniperBolt.specs().cooldown);
+            app.update();
+            app.world().get::<Transform>(hand).unwrap().translation
+        };
+        let rest = at(&mut app, None);
+        // The hand holds the knob through the stroke, back and home again.
+        for t in [0.1, 0.2, 0.3, 0.45, 0.6] {
+            let held = at(&mut app, Some(t));
+            assert!(
+                held.distance(bolt_knob(t)) < 0.02,
+                "hand {held} off the knob at {t}"
+            );
+            assert!(held.distance(rest) > 0.05, "hand still on the grip at {t}");
+        }
+        assert!(
+            at(&mut app, Some(0.3)).z > at(&mut app, Some(0.1)).z + 0.06,
+            "rides the bolt back"
+        );
+        // It is back on the grip before the next shot.
+        assert!(at(&mut app, Some(0.92)).distance(rest) < 1e-4);
+        // Other rifles keep the hand on the grip.
+        app.world_mut().resource_mut::<Player>().rifle = RifleVariant::Service;
+        app.world_mut().resource_mut::<Player>().cooldown = 0.05;
+        app.update();
+        assert_eq!(
+            app.world().get::<Transform>(hand).unwrap().translation,
+            GRIP
+        );
     }
 
     #[test]
