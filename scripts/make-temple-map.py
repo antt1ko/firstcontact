@@ -1934,7 +1934,7 @@ assert _counts["blossom"] >= 100 and _counts["stalks"] >= 1500 and _counts["sway
 assert not any(d["shape"] == "sphere" and d.get("sway") == "hang" for d in decorations)
 assert sum(s["name"] == "trunk" for s in solids) >= 25
 print(_counts)
-assert len(decorations) <= 6656 and len(models) <= 4096 and len(lights) <= 24, \
+assert len(decorations) <= 13312 and len(models) <= 4096 and len(lights) <= 24, \
     (len(decorations), len(models), len(lights))
 wood_triangles = write_cherry_wood()
 OUT.write_text(json.dumps(m, separators=(",", ":")) + "\n")

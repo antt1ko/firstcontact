@@ -577,6 +577,14 @@ impl AimState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct AgentSettings {
+    pub claude: bool,
+    pub review: bool,
+    pub skip_preload: bool,
+}
+
 #[derive(Serialize, Deserialize, Default)]
 struct SavedConfig {
     #[serde(default = "default_sensitivity")]
@@ -622,6 +630,8 @@ struct SavedConfig {
     /// motion (#126).
     #[serde(default = "default_raw_mouse")]
     raw_mouse: bool,
+    #[serde(default)]
+    agent: AgentSettings,
     #[serde(default = "scroll_enabled")]
     scroll_weapons: bool,
 }
@@ -782,6 +792,12 @@ fn to_text(cfg: &SavedConfig) -> String {
         "# true skips scenery hidden behind walls and terrain (experimental)\nocclusion_culling = {}\n",
         cfg.occlusion_culling
     );
+    out += &format!(
+        "design_agent = {}\ndesign_preload = {}\ndesign_auto_apply = {}\n",
+        if cfg.agent.claude { "Claude" } else { "Codex" },
+        !cfg.agent.skip_preload,
+        !cfg.agent.review
+    );
     out += &format!("scroll_weapons = {}\n", cfg.scroll_weapons);
     if RAW_MOUSE {
         out += &format!("raw_mouse = {}\n", cfg.raw_mouse);
@@ -834,6 +850,7 @@ fn from_text(text: &str) -> SavedConfig {
         max_fps: None,
         raw_mouse: default_raw_mouse(),
         scroll_weapons: true,
+        agent: AgentSettings::default(),
     };
     let mut keys = false;
     for line in text.lines().map(str::trim) {
@@ -885,6 +902,22 @@ fn from_text(text: &str) -> SavedConfig {
                 }
                 "occlusion_culling" => cfg.occlusion_culling = value.parse().unwrap_or(false),
                 "raw_mouse" => cfg.raw_mouse = value.parse().unwrap_or(cfg.raw_mouse),
+                "design_agent"
+                    if value.eq_ignore_ascii_case("Claude")
+                        || value.eq_ignore_ascii_case("Codex") =>
+                {
+                    cfg.agent.claude = value.eq_ignore_ascii_case("Claude")
+                }
+                "design_preload" => {
+                    if let Ok(v) = value.parse::<bool>() {
+                        cfg.agent.skip_preload = !v;
+                    }
+                }
+                "design_auto_apply" => {
+                    if let Ok(v) = value.parse::<bool>() {
+                        cfg.agent.review = !v;
+                    }
+                }
                 "scroll_weapons" => {
                     cfg.scroll_weapons = value.parse().unwrap_or(cfg.scroll_weapons)
                 }
@@ -958,6 +991,7 @@ fn load_saved() -> SavedConfig {
             max_fps: None,
             raw_mouse: default_raw_mouse(),
             scroll_weapons: true,
+            agent: AgentSettings::default(),
         };
     };
     match std::fs::read(&path) {
@@ -981,6 +1015,7 @@ fn load_saved() -> SavedConfig {
                 max_fps: None,
                 raw_mouse: default_raw_mouse(),
                 scroll_weapons: true,
+                agent: AgentSettings::default(),
             }),
         Err(_) => SavedConfig {
             sensitivity: 1.0,
@@ -1000,6 +1035,7 @@ fn load_saved() -> SavedConfig {
             max_fps: None,
             raw_mouse: default_raw_mouse(),
             scroll_weapons: true,
+            agent: AgentSettings::default(),
         },
     }
 }
@@ -1121,6 +1157,7 @@ fn saved_from(
         max_fps: None,
         raw_mouse: default_raw_mouse(),
         scroll_weapons: true,
+        agent: AgentSettings::default(),
     }
 }
 
@@ -1135,6 +1172,8 @@ pub(super) struct Settings {
     pub invert: bool,
     pub raw_mouse: bool,
     pub scroll_weapons: bool,
+    pub agent: AgentSettings,
+    draft_agent: AgentSettings,
     volume: f32,
     // Active (persisted) state.
     bindings: Vec<Binding>,
@@ -1187,6 +1226,8 @@ impl Default for Settings {
             invert: saved.invert,
             raw_mouse: saved.raw_mouse,
             scroll_weapons: saved.scroll_weapons,
+            agent: saved.agent,
+            draft_agent: saved.agent,
             volume: saved.volume.clamp(0., 1.),
             draft_sensitivity: saved.sensitivity.clamp(0.1, 4.0),
             draft_invert: saved.invert,
@@ -1402,6 +1443,7 @@ impl Settings {
         self.invert = self.draft_invert;
         self.raw_mouse = self.draft_raw_mouse;
         self.scroll_weapons = self.draft_scroll_weapons;
+        self.agent = self.draft_agent;
         self.volume = self.draft_volume;
         self.bindings = self.draft_bindings.clone();
         self.aim = self.draft_aim;
@@ -1440,6 +1482,7 @@ impl Settings {
         saved.max_fps = self.max_fps;
         saved.raw_mouse = self.raw_mouse;
         saved.scroll_weapons = self.scroll_weapons;
+        saved.agent = self.agent;
         saved
     }
 
@@ -1468,6 +1511,7 @@ impl Settings {
         self.draft_invert = self.invert;
         self.draft_raw_mouse = self.raw_mouse;
         self.draft_scroll_weapons = self.scroll_weapons;
+        self.draft_agent = self.agent;
         self.draft_volume = self.volume;
         self.draft_bindings = self.bindings.clone();
         self.draft_aim = self.aim;
@@ -1490,6 +1534,7 @@ impl Settings {
         self.draft_invert = false;
         self.draft_raw_mouse = default_raw_mouse();
         self.draft_scroll_weapons = true;
+        self.draft_agent = AgentSettings::default();
         self.draft_volume = 1.0;
         self.capturing = None;
         self.set_status("Defaults restored. Apply to save.");
@@ -1500,6 +1545,7 @@ impl Settings {
             || self.draft_invert != self.invert
             || self.draft_raw_mouse != self.raw_mouse
             || self.draft_scroll_weapons != self.scroll_weapons
+            || self.draft_agent != self.agent
             || self.draft_volume != self.volume
             || self.draft_bindings != self.bindings
             || self.draft_aim != self.aim
@@ -1673,6 +1719,7 @@ enum Tab {
     Controls,
     Graphics,
     Storage,
+    Agent,
 }
 
 impl Tab {
@@ -1681,6 +1728,7 @@ impl Tab {
             Self::Controls => "CONTROLS",
             Self::Graphics => "GRAPHICS",
             Self::Storage => "STORAGE",
+            Self::Agent => "AGENT",
         }
     }
 }
@@ -1877,6 +1925,7 @@ fn build_panel(root: &mut ChildSpawnerCommands) {
         build_body(panel);
         build_graphics(panel);
         build_storage(panel);
+        build_agent(panel);
         build_footer(panel);
     });
 }
@@ -1903,7 +1952,7 @@ fn build_header(panel: &mut ChildSpawnerCommands) {
                     ..default()
                 })
                 .with_children(|tabs| {
-                    for tab in [Tab::Controls, Tab::Graphics, Tab::Storage] {
+                    for tab in [Tab::Controls, Tab::Graphics, Tab::Storage, Tab::Agent] {
                         tabs.spawn((
                             TabButton(tab),
                             Button,
@@ -2095,6 +2144,78 @@ fn build_graphics(panel: &mut ChildSpawnerCommands) {
                 TextColor(pal::AMBER_SOFT),
             ));
         });
+}
+
+#[derive(Component, Clone, Copy)]
+enum AgentOption {
+    Claude,
+    SkipPreload,
+    Review,
+}
+impl AgentOption {
+    fn value(self, prefs: &mut AgentSettings) -> &mut bool {
+        match self {
+            Self::Claude => &mut prefs.claude,
+            Self::SkipPreload => &mut prefs.skip_preload,
+            Self::Review => &mut prefs.review,
+        }
+    }
+}
+
+#[derive(Component)]
+struct AgentChoice(AgentOption, bool);
+
+fn build_agent(panel: &mut ChildSpawnerCommands) {
+    panel.spawn((TabPanel(Tab::Agent),Node{
+        width:percent(100),flex_grow:1.,flex_direction:FlexDirection::Column,
+        padding:UiRect::axes(px(28),px(20)),row_gap:px(12),display:Display::None,..default()
+    },BackgroundColor(pal::PANEL))).with_children(|body|{
+        body.spawn(text_small("F7   /   MAP DESIGNER",pal::AMBER,16.));
+        body.spawn(text_small("Launch First Contact Designer to use your signed-in CLI. Requests include your pin and nearby map geometry.",pal::TEXT_MUTED,13.));
+        for (setting,name,options,hint) in [
+            (AgentOption::Claude,"Default agent",["Codex","Claude"],"Cmd+P or Ctrl+P in F7 switches agents for this session."),
+            (AgentOption::SkipPreload,"Design guide",["On launch","First request"],"On launch uses one agent turn to prepare the next Designer session."),
+            (AgentOption::Review,"Agent edits",["Automatic","Review first"],"Automatic applies edits immediately. Review first waits for Enter in F7."),
+        ] {
+            body.spawn((Node{width:percent(100),align_items:AlignItems::Center,padding:UiRect::all(px(14)),column_gap:px(10),..default()},BackgroundColor(pal::PANEL_DEEP))).with_children(|row|{
+                row.spawn(Node{flex_direction:FlexDirection::Column,flex_grow:1.,flex_basis:px(0),row_gap:px(5),..default()}).with_children(|copy|{
+                    copy.spawn(text_small(name,pal::TEXT,15.));
+                    copy.spawn(text_small(hint,pal::TEXT_MUTED,12.));
+                });
+                for (i,label) in options.iter().enumerate(){
+                    row.spawn((Button, AgentChoice(setting,i==1),Node{width:px(134),justify_content:JustifyContent::Center,padding:UiRect::axes(px(6),px(10)),..default()},BackgroundColor(pal::ROW))).with_child(text_small(label,pal::TEXT,14.));
+                }
+            });
+        }
+        body.spawn(text_small("Apply saves your preferences on this computer. Agent credentials stay in the CLI.",pal::TEXT_MUTED,12.));
+    });
+}
+
+fn agent_controls(
+    mut s: ResMut<Settings>,
+    mut buttons: Query<(&Interaction, &AgentChoice, &mut BackgroundColor)>,
+) {
+    if !s.open || s.tab != Tab::Agent {
+        return;
+    }
+    for (interaction, AgentChoice(option, value), _) in &buttons {
+        if *interaction == Interaction::Pressed {
+            *option.value(&mut s.draft_agent) = *value;
+        }
+    }
+    let mut prefs = s.draft_agent;
+    for (interaction, AgentChoice(option, value), mut bg) in &mut buttons {
+        let color = if *option.value(&mut prefs) == *value {
+            pal::ROW_SELECTED
+        } else if *interaction == Interaction::Hovered {
+            pal::ROW_HOVER
+        } else {
+            pal::ROW
+        };
+        if bg.0 != color {
+            bg.0 = color;
+        }
+    }
 }
 
 fn build_storage(panel: &mut ChildSpawnerCommands) {
@@ -2944,6 +3065,7 @@ pub(super) fn install(app: &mut App) {
             dynamic_controls.after(menu),
             occlusion_controls.after(menu),
             max_fps_controls.after(menu),
+            agent_controls.after(menu),
         ),
     );
 }
@@ -3532,6 +3654,7 @@ impl Settings {
             max_fps: None,
             raw_mouse: default_raw_mouse(),
             scroll_weapons: true,
+            agent: AgentSettings::default(),
         };
         let bindings = bindings_from_saved(&saved);
         Self {
@@ -3540,11 +3663,13 @@ impl Settings {
             invert: false,
             raw_mouse: RAW_MOUSE,
             scroll_weapons: true,
+            agent: AgentSettings::default(),
             volume: 1.0,
             draft_sensitivity: 1.0,
             draft_invert: false,
             draft_raw_mouse: RAW_MOUSE,
             draft_scroll_weapons: true,
+            draft_agent: AgentSettings::default(),
             draft_volume: 1.0,
             draft_bindings: bindings.clone(),
             bindings,
@@ -3760,6 +3885,35 @@ mod tests {
         point(&mut app, sensitivity, 0.6, Interaction::None);
         app.update();
         assert_eq!(app.world().resource::<Settings>().draft_sensitivity, 4.);
+    }
+
+    #[test]
+    fn agent_choices_are_drafts_and_survive_settings_round_trip() {
+        let mut app = open_controls();
+        app.add_systems(Update, agent_controls);
+        app.world_mut().resource_mut::<Settings>().tab = Tab::Agent;
+        let ids: Vec<_> = app
+            .world_mut()
+            .query::<(Entity, &AgentChoice)>()
+            .iter(app.world())
+            .filter(|(_, choice)| choice.1)
+            .map(|(e, _)| e)
+            .collect();
+        assert_eq!(ids.len(), 3);
+        for id in ids {
+            app.world_mut().entity_mut(id).insert(Interaction::Pressed);
+        }
+        app.update();
+        let mut s = app.world_mut().resource_mut::<Settings>();
+        assert!(s.draft_changed());
+        assert_eq!(s.agent, AgentSettings::default());
+        let chosen = s.draft_agent;
+        assert!(chosen.claude && chosen.review && chosen.skip_preload);
+        s.cancel();
+        assert_eq!(s.draft_agent, s.agent);
+        s.agent = chosen;
+        assert_eq!(from_text(&to_text(&s.saved())).agent, chosen);
+        assert_eq!(from_text("").agent, AgentSettings::default());
     }
 
     #[test]

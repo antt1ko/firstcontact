@@ -37,6 +37,7 @@ pub const MAX_PETAL_FALLS: usize = 64;
 // will accept for positions, sizes, rotations and scales. The two
 // shipped maps (`range` and `embassy`) both fit comfortably within these
 // limits; the shipped-map test checks that they load.
+pub const MAX_DECORATIONS: usize = 13_312;
 pub const MAX_SOLIDS: usize = 8_192;
 pub const MAX_SCENERY: usize = 8_192;
 /// Maximum absolute value of any position component. Embassy is
@@ -473,7 +474,14 @@ pub struct SceneryData {
 #[serde(rename_all = "snake_case")]
 pub enum Shape {
     Box,
+    Cone,
+    Wedge,
     Cylinder,
+    RoundedCylinder,
+    Half {
+        source: Primitive,
+        face: FaceAxis,
+    },
     Sphere,
     /// A whole bamboo culm with its leaves (#840). `size` is its foot
     /// diameter, height and foot diameter; `rot` turns +Y onto the line it
@@ -481,6 +489,25 @@ pub enum Shape {
     /// to. The client draws a tapering, smoothly curving stalk in metres,
     /// so `size` does not scale the mesh.
     Culm,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Primitive {
+    Sphere,
+    Cylinder,
+    RoundedCylinder,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaceAxis {
+    PositiveX,
+    NegativeX,
+    PositiveY,
+    NegativeY,
+    PositiveZ,
+    NegativeZ,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -950,8 +977,16 @@ pub struct MinimapData {
     pub cells: String,
 }
 
+pub enum VisualChange {
+    Details,
+    Growth(Vec<usize>),
+    Solids,
+}
+
 #[derive(Default)]
 pub struct MapDetails {
+    /// Only a live delta against this exact scene can reuse its other layers.
+    pub live_edit: Option<(Option<[u8; 32]>, VisualChange)>,
     pub surface_tiles: std::collections::BTreeMap<usize, String>,
     /// The map file's id, such as `river` for an upload in the Castle slot.
     pub name: String,
@@ -1308,7 +1343,10 @@ impl MapFile {
         fn bounded(value: f32, min: f32, max: f32) -> bool {
             value.is_finite() && (min..=max).contains(&value)
         }
-        if self.decorations.len() > 6656 || self.models.len() > 4096 || self.lights.len() > 24 {
+        if self.decorations.len() > MAX_DECORATIONS
+            || self.models.len() > 4096
+            || self.lights.len() > 24
+        {
             return Err(invalid(
                 "map exceeds decoration, model, or light count limit",
             ));
@@ -1722,6 +1760,7 @@ impl MapFile {
             _ => (None, Vec::new()),
         };
         range.5 = MapDetails {
+            live_edit: None,
             name: self.id.clone(),
             decorations: self.decorations.clone(),
             lights: self.lights.clone(),

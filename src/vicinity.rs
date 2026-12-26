@@ -37,6 +37,15 @@ pub struct Block {
     material: String,
     #[serde(default)]
     yaw_deg: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repeat: Option<ArrayPattern>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ArrayPattern {
+    count: usize,
+    delta: Vec3,
 }
 
 pub fn movable(s: &SolidData) -> bool {
@@ -164,7 +173,7 @@ impl EditorSession {
                 camera_relative,
             } => {
                 if indices.is_empty()
-                    || indices.len() > 32
+                    || indices.len() > start
                     || indices
                         .iter()
                         .collect::<std::collections::BTreeSet<_>>()
@@ -176,7 +185,7 @@ impl EditorSession {
                     || !(0.1..=4.).contains(scale)
                 {
                     return Err(
-                        "Select 1–32 distinct solid IDs, translate up to 12 m and scale by 0.1–4"
+                        "Select distinct existing solid IDs, translate up to 12 m and scale by 0.1–4"
                             .into(),
                     );
                 }
@@ -217,8 +226,11 @@ impl EditorSession {
                 });
             }
             Action::Create { boxes } => {
-                if boxes.is_empty() || boxes.len() > 32 {
-                    return Err("Create 1–32 solids".into());
+                let remaining = crate::sim::maps::MAX_SOLIDS.saturating_sub(start);
+                if boxes.is_empty() || boxes.len() > remaining {
+                    return Err(format!(
+                        "Supply at least one box. {remaining} solid slots available."
+                    ));
                 }
                 let mut parts = vec![];
                 for b in boxes {
@@ -230,14 +242,32 @@ impl EditorSession {
                     {
                         return Err("Use dimensions 0.01–12 m and centers within 18 m".into());
                     }
-                    let mut part = piece(
-                        &b.material,
-                        b.center,
-                        b.size,
-                        super::material_color(&b.material)?,
-                    );
-                    part.rot = Quat::from_rotation_y(b.yaw_deg.to_radians()).to_array();
-                    parts.push(part);
+                    let (count, delta) = b
+                        .repeat
+                        .as_ref()
+                        .map_or((1, Vec3::ZERO), |r| (r.count, r.delta));
+                    if count > remaining - parts.len() {
+                        return Err(format!("Only {remaining} solid slots available."));
+                    }
+                    if count == 0 || (count > 1 && delta.length() < 0.01) {
+                        return Err(
+                            "Use a positive count and space copies at least 1 cm apart".into()
+                        );
+                    }
+                    for j in 0..count {
+                        let center = b.center + delta * j as f32;
+                        if !check(center) {
+                            return Err("Keep every copy within 18 m".into());
+                        }
+                        let mut part = piece(
+                            &b.material,
+                            center,
+                            b.size,
+                            super::material_color(&b.material)?,
+                        );
+                        part.rot = Quat::from_rotation_y(b.yaw_deg.to_radians()).to_array();
+                        parts.push(part);
+                    }
                 }
                 return Ok(Plan {
                     indices: vec![],

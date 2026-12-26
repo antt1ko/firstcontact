@@ -21,7 +21,14 @@ impl<'a> Batches<'a> {
     pub fn collect(&mut self, prop: &'a Decoration) -> bool {
         let m = &prop.material;
         if m.texture.is_some()
-            || prop.shape == Shape::Culm
+            || matches!(
+                prop.shape,
+                Shape::Culm
+                    | Shape::Cone
+                    | Shape::Wedge
+                    | Shape::RoundedCylinder
+                    | Shape::Half { .. }
+            )
             || m.emissive.is_some()
             || m.opacity.unwrap_or(1.) != 1.
             || m.metallic != 0.
@@ -80,6 +87,7 @@ impl<'a> Batches<'a> {
             Mesh::from(Cylinder::new(0.5, 1.)),
             Cylinder::new(0.5, 1.).mesh().resolution(10).build(),
         ];
+        let smooth = Sphere::new(0.5).mesh().uv(32, 20);
         let spheres = [
             Sphere::new(0.5).mesh().uv(14, 10),
             Sphere::new(0.5).mesh().uv(8, 6),
@@ -123,8 +131,19 @@ impl<'a> Batches<'a> {
                         let template = match p.shape {
                             Shape::Box => tiled.as_ref().unwrap_or(&cube),
                             Shape::Cylinder => &cylinders[level],
+                            Shape::Sphere
+                                if level == 0 && Vec3::from_array(p.size).max_element() >= 0.25 =>
+                            {
+                                &smooth
+                            }
                             Shape::Sphere => &spheres[level],
-                            Shape::Culm => unreachable!("culms are drawn alone"),
+                            Shape::Culm
+                            | Shape::Cone
+                            | Shape::Wedge
+                            | Shape::RoundedCylinder
+                            | Shape::Half { .. } => {
+                                unreachable!("drawn separately")
+                            }
                         };
                         let transform =
                             Transform::from_translation(Vec3::from_array(p.pos) - center)

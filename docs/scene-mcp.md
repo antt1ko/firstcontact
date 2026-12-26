@@ -6,6 +6,26 @@ normal and distance in metres. Y points up. A wall gets an amber outline.
 A point on the ground or a tree trunk gets a small marker. Visual-only
 decorations do not stop the ray.
 
+## F1 agent preferences
+
+Open **F1 → Agent** and choose **Apply** to save the settings on this computer.
+The desktop Designer listener uses these choices. On macOS, the regular client (including browser joins) runs an optional
+personal executable at `~/Library/Application Support/firstcontact/start-agent`
+when the server grants this client editing or when you first open F7 offline.
+Without that executable the client starts no agent. F7 hides the panel without
+ending the session. Revoking the grant, disconnecting or quitting closes the
+hook’s stdin. The hook must exit on EOF. It receives a private mailbox in
+`FC_DESIGN_DIR` and the selected map, agent and preload choice in
+`FC_DESIGN_MAP`, `FC_DESIGN_AGENT` and `FC_DESIGN_PRELOAD`. A client launched by
+an external MCP bridge keeps using that bridge. Keep CLI policies personal.
+
+- **Default agent** selects Codex or Claude. Ctrl+P or Cmd+P in F7 temporarily switches agents.
+- **Design guide** prepares the selected agent on the next launch or waits until the first request. Preparing at launch uses one turn.
+- **Agent edits** applies edits automatically or holds the proposal for Enter in F7. Esc rejects a pending preview. Saving the map is separate.
+
+External MCP clients control their own calls to `commit_preview`. Credentials
+stay with the CLI. The settings file contains only preferences.
+
 ## Try it locally
 
 Build from the repository root with `cargo build --locked --release --bin first-contact`.
@@ -18,14 +38,18 @@ game and a loopback bridge. Only one bridge should run per OS user.
 | --- | --- |
 | Pin what you aim at | F7 |
 | Type or paste a short request | Ctrl+V or Cmd+V, then Enter |
-| Dictate on Mac | Right Option in F7 opens a native field. If Flow consumes the shortcut, press Cmd+D first and dictate there. Review brings the transcript back to F7. Enter submits it. |
-| Walk and inspect | F7 or Esc, then click into the game |
+| Dictate on Mac | In F7, tap Right Command or press Right Option to open a native field. If Flow consumes the shortcut, press Ctrl+D or Cmd+D first and dictate there. Review brings the transcript back to F7. Enter submits it. |
+| Walk and inspect | F7 hides the panel while the agent continues on the pinned target. F7 again returns to the request. |
 | Bring back the last pin | Shift+F7 while the revision still matches |
 | Confirm a pending site, move or texture | Enter with an empty prompt |
-| Cancel a proposal | Esc |
-| Undo across pins | Cmd+Z or Ctrl+Z |
-| Redo | Cmd+Shift+Z or Ctrl+Shift+Z |
-| Save offline | F6 and Save .map.json. This writes the map in this checkout. |
+| Cancel | Ctrl+Esc or Cmd+Esc while waiting, Esc for a staged preview |
+| Undo across pins | Shift+Down |
+| Redo | Shift+Up |
+| Save offline | Click **Save map** in F7 or press Ctrl+S or Cmd+S. This writes applied changes to the opened map file. |
+
+While F7 is open, typing takes priority over game shortcuts, including K for
+kits. The amber spinner indicates a submitted request is waiting for a reply.
+It does not indicate whether an agent is connected. While walking online, stay within 4 m of the original viewpoint for server validation.
 
 Quick phrases run locally without a provider. Try “make this brick and 3 m
 tall”, “a bit lower”, “waist high”, “more leaves”, “lower branches”, “wider
@@ -69,8 +93,13 @@ the agent can call `ask_user_for_clarification` to show “The left post or the 
 in F7. It then calls `wait_for_instruction` again for your reply.
 
 In either workflow, review the proposal and press Enter or have the agent
-call `commit_preview`. This applies the edit to the current session. Use F6
-separately to save an offline map to disk.
+call `commit_preview`. This applies the edit to the current session. Use **Save map** in F7 to persist offline edits.
+
+At MCP initialization the agent receives a design guide with placement,
+material, grouping and surface treatment examples. Live geometry is supplied
+on inspection. Read `conversation` for prior exchanges and `brief` for the
+newest message. A new pin or provider switch clears the game-side conversation.
+The edit stack tracks applied changes separately.
 
 ## Give the agent context
 
@@ -89,8 +118,14 @@ separately to save an offline map to disk.
    or press Enter in F7. Esc cancels. Always use the newest selection and
    refresh IDs after changes.
 5. Read `timeline.steps` and `timeline.cursor` from `inspect_selection`.
-   The cursor counts applied edits. Call `step_history` with `undo` or
-   `redo` to move one step.
+   The cursor counts applied edits. F7 stacks edits newest first above
+   `00 Starting point`, the state before the oldest retained edit. Shift+Up and Shift+Down
+   move the marker and restore that state without removing rows. With the text
+   field empty, Delete removes the marked edit and moves back one step.
+   Later edits remain available unless they depend on the removed object,
+   in which case deletion is refused. The starting point cannot be deleted.
+   A new edit clears redo. Call `step_history` with
+   `undo` or `redo` to move one step.
 
 For example, if inspection identifies solids 17 and 23 as the relevant
 pieces, move them together half a metre left relative to the camera. Replace
@@ -105,12 +140,53 @@ and forward. Positive yaw rotates around Y. Uniform scale and yaw use the
 mean of all selected centers as the pivot. Use the complete `indices` list
 for a grouped object or choose individual `index` values.
 
-To create solid geometry, supply up to 32 boxes with absolute centers within
-18 m. Dimensions are 0.01–12 m. This example creates a low timber beam.
+To create solid geometry, supply boxes with absolute centers within
+18 m. Dimensions are 0.01–12 m. An optional `"repeat":{"count":12,"delta":[0.3,0,0]}` on a box
+places twelve copies including the original, spaced 30 cm along world X.
+The limit counts expanded solids. Multiplayer still limits each transfer to
+30,000 bytes. Split large online designs into smaller edits.
+This example creates a low timber beam.
 
 ```json
 {"selection": 123, "edit": {"kind": "create", "boxes": [{"center": [2, 0.2, -3], "size": [3, 0.4, 0.3], "material": "wood"}]}}
 ```
+
+## Modify existing visible parts
+
+A pin may hit an invisible collision box. Inspect the nearest 128 static
+decorations within 6 m of the hit using `inspect_selection(include_nearby=true)`.
+Use `vicinity.decorations` indices only. They are separate from solid indices.
+Check position, color, size and rotation to distinguish body panels, glass,
+rubber and trim. Stage up to 48 changes in one `preview_edit` call.
+
+```json
+{"selection":123,"edit":{"kind":"modify","decorations":[{"index":12,"shape":"rounded_cylinder"},{"index":13,"color":16711680}]}}
+```
+
+Replace the example IDs with current IDs. Color is 24-bit RGB. Size is local
+XYZ in metres. Position, rotation and collision stay fixed. F7 shows a pending
+edit count. Enter applies the group, Esc cancels and undo restores the group.
+This edits map primitives. It cannot change vertices inside imported GLBs.
+
+To cap a curved primitive through its centre, set `flat_face` on a modify
+entry to `positive_x`, `negative_x`, `positive_y`, `negative_y`, `positive_z`
+or `negative_z`. The named local half is removed. Set `shape` to `sphere`
+in the same request to start from a box. A material can take a bundled
+`texture` and an `opacity` between 0 and 1.
+
+Choose complexity based on the design. Read `vicinity.remaining_solids` and
+`vicinity.remaining_decorations` before allocating parts. Local requests fit
+within 512 KiB. Group related parts into one undoable edit. Cones point
+along local +Y. A wedge has a right triangular face in XY and depth along Z.
+Use `yaw_deg`, `pitch_deg` and `roll_deg` for local YXZ rotations. Surface-aligned
+parts use yaw alone. Ask for the subject, scale, pose and defining features.
+The design guide asks agents to check the silhouette and connections from two
+directions. The bridge sends geometry, without a rendered screenshot.
+
+For a cosmetic treatment on a pinned hit plane use `details` with thin parts,
+`align_surface: true`, world offsets and local Z thickness. The editor aligns
+local +Z to the hit normal and adds 2 mm of clearance. This works best where
+the collision plane matches the visible face. It does not wrap around corners.
 
 ## Use a generated texture
 
@@ -177,7 +253,7 @@ the stdio companion can instead own a game using `start_design`.
 
 ## Multiplayer
 
-Use matching FC65 builds for the server and every player. Set
+Use matching FC66 builds for the server and every player. Set
 `FC_DESIGN_SERVER=host:port` when starting the bridge to join through the
 normal client connection. Sign in as an admin. Use **F5 → Toggle Edit (F7)**
 or `/edit on`, then close the menu. Only the admin holding the editing session
@@ -209,7 +285,7 @@ Profiles live in `design.json` beside user settings. Enter a key at the hidden
 terminal prompt or supply `FC_DESIGN_KEY_LOCAL` or `FC_DESIGN_KEY_HOSTED`
 from a private environment. Leave the key blank for a local model that needs
 none. Profile files contain no keys. Ctrl+P or Cmd+P in F7 switches among the
-profiles supplied at launch. A free-text submission sends the brief, pinned
+profiles supplied at launch. A free-text submission sends the brief, up to six recent exchanges, pinned
 pose, selected solid and nearby geometry to that provider and may incur charges. The game
 validates returned changes before applying them. The provider cannot save
 files or execute commands through the design tools.

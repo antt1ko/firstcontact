@@ -17,6 +17,7 @@ pub enum UndoEntry {
     Patch(usize, SolidData, Option<String>),
     Tile(usize, Option<String>),
     Group(usize, usize),
+    Appearance(Vec<(usize, Decoration)>),
     Transform(Vec<(usize, SolidData)>),
     Detail(Vec3, usize, usize, Vec<(usize, String)>),
     Solid,
@@ -158,6 +159,11 @@ impl EditorSession {
                     self.file.scenery[i].name = name;
                 }
             }
+            UndoEntry::Appearance(old) => {
+                for (i, prop) in old {
+                    self.file.decorations[i] = prop;
+                }
+            }
             UndoEntry::Tile(i, old) => set_tile(&mut self.file, i, old),
             UndoEntry::Group(i, _) => self.file.solids.truncate(i),
             UndoEntry::Transform(old) => {
@@ -234,6 +240,83 @@ pub struct Patch {
     pub plant: Option<String>,
     #[serde(default)]
     pub parts: Vec<Detail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decorations: Vec<Appearance>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Appearance {
+    pub index: usize,
+    pub color: Option<u32>,
+    pub shape: Option<Shape>,
+    pub texture: Option<Texture>,
+    pub opacity: Option<f32>,
+    pub flat_face: Option<crate::sim::maps::FaceAxis>,
+    pub size: Option<[f32; 3]>,
+}
+
+pub fn revised_details(
+    file: &MapFile,
+    point: Vec3,
+    edits: &[Appearance],
+) -> Result<Vec<(usize, Decoration)>, String> {
+    if edits.is_empty() || edits.len() > 48 {
+        return Err("Select 1–48 details".into());
+    }
+    let mut changes = Vec::new();
+    for edit in edits {
+        let i = edit.index;
+        let old = file.decorations.get(i).ok_or("Unknown decoration")?;
+        if Vec3::from_array(old.pos).distance(point) > 6.
+            || old.sway.is_some()
+            || old.shape == Shape::Culm
+            || changes.iter().any(|(j, _)| *j == i)
+        {
+            return Err("Select distinct static details within 6 m of the pin".into());
+        }
+        let mut next = old.clone();
+        if let Some(color) = edit.color {
+            if color > 0xffffff {
+                return Err("Use a 24-bit RGB color".into());
+            }
+            next.material.color = color;
+        }
+        if let Some(shape) = &edit.shape {
+            if *shape == Shape::Culm {
+                return Err("Cannot convert to a culm".into());
+            }
+            next.shape = shape.clone();
+        }
+        if let Some(face) = edit.flat_face {
+            use crate::sim::maps::Primitive;
+            let source = match next.shape {
+                Shape::Sphere => Primitive::Sphere,
+                Shape::Cylinder => Primitive::Cylinder,
+                Shape::RoundedCylinder => Primitive::RoundedCylinder,
+                Shape::Half { source, .. } => source,
+                _ => return Err("Choose a curved primitive for a flat cut".into()),
+            };
+            next.shape = Shape::Half { source, face };
+        }
+        if let Some(texture) = &edit.texture {
+            next.material.texture = Some(texture.clone());
+        }
+        if let Some(alpha) = edit.opacity {
+            if !(0.0..=1.0).contains(&alpha) {
+                return Err("Opacity must be 0 to 1".into());
+            }
+            next.material.opacity = Some(alpha);
+        }
+        if let Some(size) = edit.size {
+            if !size.iter().all(|n| (0.005..=8.).contains(n)) {
+                return Err("Size must be 0.005 to 8 m".into());
+            }
+            next.size = size;
+        }
+        changes.push((i, next));
+    }
+    Ok(changes)
 }
 
 use crate::sim::{
@@ -249,8 +332,15 @@ pub struct Detail {
     size: [f32; 3],
     color: u32,
     texture: Option<Texture>,
+    opacity: Option<f32>,
+    #[serde(default)]
+    align_surface: bool,
     #[serde(default)]
     yaw_deg: f32,
+    #[serde(default)]
+    pitch_deg: f32,
+    #[serde(default)]
+    roll_deg: f32,
 }
 
 fn detail(
@@ -398,22 +488,38 @@ impl EditorSession {
                 }
             }
         } else {
-            if edit.parts.len() > 10 {
-                return Err("At most 10 parts per preview".into());
+            let remaining =
+                crate::sim::maps::MAX_DECORATIONS.saturating_sub(self.file.decorations.len());
+            if edit.parts.len() > remaining {
+                return Err(format!("Only {remaining} decoration slots available."));
             }
             for d in edit.parts {
                 let offset = Vec3::from_array(d.offset);
                 if offset.length() > 8. || d.size.iter().any(|v| *v > 8.) {
                     return Err("Keep details within 8 m of the pin".into());
                 }
-                details.push(detail(
-                    d.shape,
-                    hit.point + offset,
-                    d.size,
-                    d.color,
-                    d.texture,
-                    Quat::from_rotation_y(d.yaw_deg.to_radians()),
-                ));
+                let mut center = hit.point + offset;
+                let mut rotation = Quat::from_euler(
+                    EulerRot::YXZ,
+                    d.yaw_deg.to_radians(),
+                    d.pitch_deg.to_radians(),
+                    d.roll_deg.to_radians(),
+                );
+                if d.align_surface {
+                    if d.pitch_deg != 0. || d.roll_deg != 0. {
+                        return Err("Use yaw only on a surface-aligned part".into());
+                    }
+                    let normal = hit
+                        .normal
+                        .try_normalize()
+                        .ok_or("Pin a surface with a normal")?;
+                    center += normal * (d.size[2] * 0.5 + 0.002);
+                    rotation = Quat::from_rotation_arc(Vec3::Z, normal)
+                        * Quat::from_rotation_z(d.yaw_deg.to_radians());
+                }
+                let mut prop = detail(d.shape, center, d.size, d.color, d.texture, rotation);
+                prop.material.opacity = d.opacity;
+                details.push(prop);
             }
         }
         if replaced.is_empty() && plants.is_empty() && details.is_empty() {
@@ -577,6 +683,8 @@ fn set_tile(file: &mut MapFile, i: usize, value: Option<String>) {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Change {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    decorations: Vec<(usize, Decoration)>,
     updates: Vec<(usize, SolidData)>,
     group: Option<(usize, usize, Vec<SolidData>)>,
     tile: Option<(usize, Option<String>)>,
@@ -591,6 +699,7 @@ struct Change {
 impl Change {
     fn capture(file: &MapFile, entry: &UndoEntry, reverse: bool) -> Result<Self, String> {
         let mut out = Self {
+            decorations: vec![],
             updates: vec![],
             group: None,
             tile: None,
@@ -602,6 +711,12 @@ impl Change {
             add: vec![],
         };
         match entry {
+            UndoEntry::Appearance(old) => {
+                out.decorations = old
+                    .iter()
+                    .map(|(i, _)| (*i, file.decorations[*i].clone()))
+                    .collect()
+            }
             UndoEntry::Tile(i, _) => out.tile = Some((*i, file.surface_tiles.get(i).cloned())),
             UndoEntry::Group(i, n) => {
                 out.group = Some((*i, if reverse { *n } else { 0 }, file.solids[*i..].to_vec()))
@@ -633,6 +748,20 @@ impl Change {
 }
 
 pub(super) fn preserve(before: &Range, after: &mut Range) {
+    use crate::sim::maps::VisualChange;
+    // A live request changes one category. Growth appends, truncates or
+    // renames entries without shifting any of the other scenery indices.
+    let change = if before.1 != after.1 {
+        let changed = (0..before.1.len().max(after.1.len()))
+            .filter(|&i| before.1.get(i) != after.1.get(i))
+            .collect();
+        VisualChange::Growth(changed)
+    } else if before.5.decorations != after.5.decorations {
+        VisualChange::Details
+    } else {
+        VisualChange::Solids
+    };
+    after.5.live_edit = Some((before.4, change));
     after.set_door_states(&before.door_states());
     after.set_pane_states(&before.pane_states());
     after.set_spin_states(&before.spin_states().states);
@@ -656,6 +785,13 @@ pub(super) fn receive(
 
 impl Change {
     fn install(self, file: &mut MapFile, level: Level) -> io::Result<Range> {
+        self.apply_to(file)?;
+        let mut world = file.to_range(level)?;
+        stamp(&mut world, file);
+        Ok(world)
+    }
+
+    fn apply_to(self, file: &mut MapFile) -> io::Result<()> {
         let change = self;
         let bad = || io::Error::other("Map edit out of sync. Rejoin to refresh.");
         if let Some((i, t)) = change.tile {
@@ -673,6 +809,9 @@ impl Change {
         if let Some((i, solid)) = change.solid {
             *file.solids.get_mut(i).ok_or_else(bad)? = solid;
         }
+        for (i, part) in change.decorations {
+            *file.decorations.get_mut(i).ok_or_else(bad)? = part;
+        }
         file.scenery.truncate(change.plants);
         file.decorations.truncate(change.details);
         for (i, name) in change.rename {
@@ -680,9 +819,7 @@ impl Change {
         }
         file.scenery.extend(change.grow);
         file.decorations.extend(change.add);
-        let mut world = file.to_range(level)?;
-        stamp(&mut world, file);
-        Ok(world)
+        Ok(())
     }
 }
 
@@ -698,7 +835,10 @@ pub struct Timeline {
     past: Vec<Step>,
     future: Vec<Step>,
 }
+pub const DELETE_STEP: i8 = -2;
+
 enum Transition {
+    Delete(Vec<Step>),
     New,
     Back,
     Forward,
@@ -728,7 +868,7 @@ impl Timeline {
                 .map_err(|e| e.to_string())?;
             return Ok((built, next, Transition::Forward));
         }
-        if patch.is_none() || step == Some(-1) {
+        if patch.is_none() || matches!(step, Some(-1 | DELETE_STEP)) {
             let prev = self.past.last().ok_or("Nothing to undo")?.clone();
             if patch.is_none()
                 && (prev.surface != req.surface
@@ -742,7 +882,12 @@ impl Timeline {
                 .map_err(|e| e.to_string())?
                 .ok_or("Nothing to undo")?;
             stamp(&mut built, &s.file);
-            return Ok((built, prev, Transition::Back));
+            let transition = if step == Some(DELETE_STEP) {
+                Transition::Delete(self.without_current(&s.file, &prev)?)
+            } else {
+                Transition::Back
+            };
+            return Ok((built, prev, transition));
         }
         let patch = patch.unwrap();
         let built = if let Some(action) = patch.action {
@@ -779,7 +924,15 @@ impl Timeline {
                 .ray(req.eye, req.forward, 250.)
                 .filter(|h| h.surface == req.surface)
                 .ok_or("Surface changed. Pin again.")?;
-            if patch.plant.is_some() || !patch.parts.is_empty() {
+            if !patch.decorations.is_empty() {
+                let changes = revised_details(&s.file, hit.point, &patch.decorations)?;
+                let old = changes
+                    .into_iter()
+                    .map(|(i, v)| (i, std::mem::replace(&mut s.file.decorations[i], v)))
+                    .collect();
+                s.history.push(UndoEntry::Appearance(old));
+                s.file.to_range(s.level).map_err(|e| e.to_string())?
+            } else if patch.plant.is_some() || !patch.parts.is_empty() {
                 s.paint(hit, patch, world)?
             } else {
                 s.patch(hit.surface, patch, player, world)?
@@ -797,8 +950,96 @@ impl Timeline {
             Transition::New,
         ))
     }
+    // Replay later deltas on a private copy. Rebuild their inverse values so
+    // undoing a later edit cannot resurrect the deleted edit.
+    fn without_current(&self, file: &MapFile, removed: &Step) -> Result<Vec<Step>, String> {
+        if self.future.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut replay: MapFile =
+            serde_json::from_slice(&serde_json::to_vec(file).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        let mut future = self.future.clone();
+        let solids = removed
+            .after
+            .group
+            .as_ref()
+            .map_or(0, |(_, _, parts)| parts.len());
+        let dependent = "A later edit uses this object. Delete that edit first.";
+        let shift = |i: &mut usize, start: usize, count: usize| -> Result<(), String> {
+            if *i >= start {
+                if *i < start + count {
+                    return Err(dependent.into());
+                }
+                *i -= count;
+            }
+            Ok(())
+        };
+        for step in future.iter_mut().rev() {
+            let c = &mut step.after;
+            c.plants = replay.scenery.len();
+            c.details = replay.decorations.len();
+            let solid = |i: &mut usize| shift(i, file.solids.len(), solids);
+            if let Some((i, _)) = &mut c.tile {
+                solid(i)?;
+            }
+            step.entry = match &step.entry {
+                UndoEntry::Group(_, n) => {
+                    let start = replay.solids.len();
+                    c.group.as_mut().ok_or(dependent)?.0 = start;
+                    UndoEntry::Group(start, *n)
+                }
+                UndoEntry::Tile(..) => {
+                    let i = c.tile.as_ref().ok_or(dependent)?.0;
+                    UndoEntry::Tile(i, replay.surface_tiles.get(&i).cloned())
+                }
+                UndoEntry::Patch(..) => {
+                    let (i, _) = c.solid.as_mut().ok_or(dependent)?;
+                    solid(i)?;
+                    UndoEntry::Patch(
+                        *i,
+                        replay.solids[*i].clone(),
+                        replay.surface_tiles.get(i).cloned(),
+                    )
+                }
+                UndoEntry::Transform(_) => {
+                    let mut old = vec![];
+                    for (i, _) in &mut c.updates {
+                        solid(i)?;
+                        old.push((*i, replay.solids[*i].clone()));
+                    }
+                    UndoEntry::Transform(old)
+                }
+                UndoEntry::Appearance(_) => {
+                    let mut old = vec![];
+                    for (i, _) in &mut c.decorations {
+                        shift(i, file.decorations.len(), removed.after.add.len())?;
+                        old.push((*i, replay.decorations[*i].clone()));
+                    }
+                    UndoEntry::Appearance(old)
+                }
+                UndoEntry::Detail(point, ..) => {
+                    let mut old = vec![];
+                    for (i, _) in &mut c.rename {
+                        shift(i, file.scenery.len(), removed.after.grow.len())?;
+                        old.push((*i, replay.scenery[*i].name.clone()));
+                    }
+                    UndoEntry::Detail(*point, c.plants, c.details, old)
+                }
+                _ => return Err(dependent.into()),
+            };
+            c.clone().apply_to(&mut replay).map_err(|e| e.to_string())?;
+        }
+        Ok(future)
+    }
+
     fn commit(&mut self, step: Step, transition: Transition) {
         match transition {
+            Transition::Delete(future) => {
+                self.past.pop();
+                self.future = future;
+                return;
+            }
             Transition::Back => {
                 self.past.pop();
                 self.future.push(step);
@@ -862,7 +1103,7 @@ impl Live {
         self.last = Some(std::time::Instant::now());
         if !req.eye.is_finite()
             || !req.forward.is_normalized()
-            || req.eye.distance(player.feet) > 4.
+            || (self.owner.is_some() && req.eye.distance(player.feet) > 4.)
         {
             return Err("Stand near the pin's original viewpoint.".into());
         }
@@ -871,7 +1112,7 @@ impl Live {
         let mut s = EditorSession::from_map_file(world.3, PathBuf::new(), file)
             .map_err(|e| e.to_string())?;
         let (mut built, step, transition) = self.timeline.stage(&mut s, world, player, &req)?;
-        let change = if matches!(transition, Transition::Back) {
+        let change = if matches!(transition, Transition::Back | Transition::Delete(_)) {
             Change::capture(&s.file, &step.entry, true)?
         } else {
             step.after.clone()
@@ -888,7 +1129,8 @@ impl Live {
         ){return Err("That would block a player.".into())}
         let data = serde_json::to_vec(&change).map_err(|e| e.to_string())?;
         let layout = serde_json::to_vec(&s.file).map_err(|e| e.to_string())?;
-        if data.len() > 30000 || layout.len() > super::map_join::MAX_BYTES {
+        if (self.owner.is_some() && data.len() > 30000) || layout.len() > super::map_join::MAX_BYTES
+        {
             return Err("Edit exceeds map transfer limit".into());
         }
         use sha2::Digest;
