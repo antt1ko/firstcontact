@@ -111,7 +111,6 @@ class Bridge(socketserver.StreamRequestHandler):
                 "edit",
                 "stage",
                 "clarify",
-                "tile",
                 "confirm",
                 "nearby",
             ):
@@ -225,8 +224,10 @@ async def wait_for_brief(timeout_seconds: int = 20) -> dict:
 
 
 @app.tool()
-def prepare_wall_texture(selection: int, filename: str) -> dict:
-    """Stage an original square texture for this wall. Put PNG or JPEG in ~/FirstContactTextures first. Confirm separately to share."""
+def set_new_texture(selection: int, filename: str, index: int | None = None) -> dict:
+    """Stage a PNG or JPEG from ~/FirstContactTextures on the pinned solid or a nearby texturable index from inspect_selection. Apply using confirm_preview with the returned selection."""
+    if index is not None and not 0 <= index < 2**32:
+        return {"error": "Use a solid index from inspect_selection"}
     from PIL import Image, ImageOps
 
     if not filename or Path(filename).name != filename:
@@ -248,9 +249,12 @@ def prepare_wall_texture(selection: int, filename: str) -> dict:
                     tile.save(buffer, format="JPEG", quality=quality, optimize=True)
                     if buffer.tell() <= 21000:
                         result = rpc(
-                            "tile",
+                            "stage",
                             selection=selection,
-                            message=base64.b64encode(buffer.getvalue()).decode(),
+                            patch={
+                                "tile": base64.b64encode(buffer.getvalue()).decode(),
+                                "texture_index": index,
+                            },
                         )
                         result["tile_px"] = size
                         return result

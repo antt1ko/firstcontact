@@ -1691,9 +1691,9 @@ fn spawn_map(
             (m, mat)
         });
     let mut tiles = std::collections::HashMap::new();
-    for (&index, tile) in &map.5.wall_tiles {
+    for (&index, tile) in &map.5.surface_tiles {
         let s = &map.0[index];
-        let Ok(img) = crate::sim::maps::wall_tile(tile) else {
+        let Ok(img) = crate::sim::maps::surface_tile(tile) else {
             continue;
         };
         use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
@@ -1939,7 +1939,7 @@ fn spawn_map(
         let mut buckets: std::collections::BTreeMap<&'static str, Vec<&crate::sim::Solid>> =
             std::collections::BTreeMap::new();
         for (index, s) in map.0.iter().enumerate() {
-            if map.5.wall_tiles.contains_key(&index)
+            if map.5.surface_tiles.contains_key(&index)
                 || s.name == "trunk"
                 || s.collision_only
                 || s.name == "moving plate"
@@ -1976,7 +1976,7 @@ fn spawn_map(
     // Bound generated geometry even for densely overlapping downloaded walls.
     let mut mesh_budget = 1_200_000;
     for (index, s) in map.0.iter().enumerate() {
-        if map.5.wall_tiles.contains_key(&index) || s.name == "trunk" || s.collision_only {
+        if map.5.surface_tiles.contains_key(&index) || s.name == "trunk" || s.collision_only {
             continue;
         }
         let clipped;

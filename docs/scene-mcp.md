@@ -96,18 +96,34 @@ To create solid geometry, supply up to 32 boxes with absolute centers within
 
 ## Use a generated texture
 
-Pin an editable wall and ask an image-capable agent to generate an original,
-seamless square tile. The agent generates the image separately and puts a PNG
-or JPEG in `~/FirstContactTextures/` on the Mac. Create this folder if missing.
-For example, ask the agent to make weathered red brick, save it as
-`brick.png`, and call `prepare_wall_texture` with that filename.
+Ask an image-capable agent to generate an original seamless square tile
+and put the PNG or JPEG in `~/FirstContactTextures/`. Create the folder if
+missing. Use `set_new_texture` with the latest selection and a filename.
+Omit `index` to use the surface under the pinned crosshair.
+
+```json
+{"selection": 123, "filename": "weathered-brick.png"}
+```
+
+To target a different object, call `inspect_selection(include_nearby=true)`
+and choose a solid with `texturable: true`. For example, to change the floor
+while looking at a doorway, pass the floor's index from that result.
+
+```json
+{"selection": 123, "filename": "stone-floor.png", "index": 17}
+```
+
+The target must be a rendered static box. Collision-only proxies, animated
+targets, trees, GLB internals and terrain meshes are excluded. The 18 m
+nearby limit uses the closest point on the box, so large floors qualify
+even when their centers are far away.
 
 This stages the tile locally. Review the source image before confirming in
 F7 or calling `confirm_preview`. The bridge center-crops and re-encodes
 the image as a JPEG up to 512 × 512 pixels and 21 KB. Only that tile goes
 into the map. It repeats every two metres across the selected solid and
 keeps its existing collision material. Choosing a stock material removes
-the override. Use up to twelve custom walls per map. Players joining later
+the override. Use up to twelve custom surfaces per map. Players joining later
 receive the same tiles. Only share images you can distribute.
 
 ## Connect an existing agent

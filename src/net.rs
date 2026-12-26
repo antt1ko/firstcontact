@@ -8109,6 +8109,9 @@ mod tests {
             .unwrap();
         let tile = base64::engine::general_purpose::STANDARD.encode(jpeg);
         assert!(tile.len() > 2048);
+        // Keep aiming at the wall while changing the ground underfoot by ID.
+        let ground = ma.ray(eye, Vec3::NEG_Y, 3.).unwrap().surface;
+        assert_eq!(ma.0[ground].name, "ground");
         a.propose(
             ma.4.unwrap(),
             eye,
@@ -8116,20 +8119,21 @@ mod tests {
             wall.surface,
             Some(editing::Patch {
                 tile: Some(tile.clone()),
+                texture_index: Some(ground),
                 ..default()
             }),
         )
         .unwrap();
         pump(&mut a, &mut b, &mut ma, &mut mb, &mut pa, &mut pb, 35);
         assert_eq!(
-            mb.5.wall_tiles.get(&wall.surface),
+            mb.5.surface_tiles.get(&ground),
             Some(&tile),
             "{:?}",
             a.edit_error()
         );
         let late = Client::with_latency(&addr, 0).unwrap();
         let (mc, _) = late.world();
-        assert_eq!(mc.5.wall_tiles, mb.5.wall_tiles);
+        assert_eq!(mc.5.surface_tiles, mb.5.surface_tiles);
         assert_eq!(mc.4, ma.4);
         assert_eq!(mc.0[wall.surface].name, "wood");
         // The Ready message crosses TCP after connect returns. Don't edit
@@ -8143,7 +8147,7 @@ mod tests {
         a.propose(ma.4.unwrap(), eye, aim, wall.surface, None)
             .unwrap();
         pump(&mut a, &mut b, &mut ma, &mut mb, &mut pa, &mut pb, 30);
-        assert!(mb.5.wall_tiles.is_empty());
+        assert!(mb.5.surface_tiles.is_empty());
         for step in [1, -1, -1] {
             a.propose(
                 ma.4.unwrap(),
@@ -8157,7 +8161,7 @@ mod tests {
             )
             .unwrap();
             pump(&mut a, &mut b, &mut ma, &mut mb, &mut pa, &mut pb, 30);
-            assert_eq!(mb.5.wall_tiles.contains_key(&wall.surface), step == 1);
+            assert_eq!(mb.5.surface_tiles.contains_key(&ground), step == 1);
             assert_eq!(ma.4, mb.4);
         }
         assert_eq!(mb.0[wall.surface].name, "wall", "{:?}", a.edit_error());

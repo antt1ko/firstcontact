@@ -125,8 +125,12 @@ pub struct MapFile {
     /// clients ignore them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub murals: Vec<MuralData>,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub wall_tiles: std::collections::BTreeMap<usize, String>,
+    #[serde(
+        default,
+        alias = "wall_tiles",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub surface_tiles: std::collections::BTreeMap<usize, String>,
 }
 
 /// Most murals a map may have; each paints its own texture at load.
@@ -439,6 +443,22 @@ pub struct SolidData {
     /// a smooth `terrain` mesh or separate visual `decorations`/`models`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub collision_only: bool,
+}
+
+impl SolidData {
+    /// Only static cuboids use the renderer's repeating tile path.
+    pub fn texturable(&self) -> bool {
+        !self.collision_only && !matches!(self.name.as_str(), "trunk" | "moving plate" | "board")
+    }
+
+    /// A floor or long facade can be within reach even if its center isn't.
+    pub fn distance_to(&self, eye: Vec3) -> f32 {
+        let offset =
+            Quat::from_array(self.rot).normalize().inverse() * (eye - Vec3::from_array(self.pos));
+        (offset.abs() - Vec3::from_array(self.size) * 0.5)
+            .max(Vec3::ZERO)
+            .length()
+    }
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
@@ -932,7 +952,7 @@ pub struct MinimapData {
 
 #[derive(Default)]
 pub struct MapDetails {
-    pub wall_tiles: std::collections::BTreeMap<usize, String>,
+    pub surface_tiles: std::collections::BTreeMap<usize, String>,
     /// The map file's id, such as `river` for an upload in the Castle slot.
     pub name: String,
     pub decorations: Vec<Decoration>,
@@ -1151,7 +1171,7 @@ fn check_quat(kind: &str, i: usize, name: &str, rot: [f32; 4]) -> io::Result<()>
 }
 
 /// Session tiles travel with the map. Bound both encoded and decoded sizes.
-pub fn wall_tile(encoded: &str) -> io::Result<image::RgbaImage> {
+pub fn surface_tile(encoded: &str) -> io::Result<image::RgbaImage> {
     use base64::Engine;
     let bad = || io::Error::other("Expected a square JPEG tile up to 512 px and 21 KB");
     if encoded.len() > 28000 {
@@ -1176,14 +1196,14 @@ pub fn wall_tile(encoded: &str) -> io::Result<image::RgbaImage> {
 
 impl MapFile {
     pub fn validate(&self, level: Level) -> io::Result<()> {
-        if self.wall_tiles.len() > 12 {
-            return Err(io::Error::other("At most twelve custom walls per map"));
+        if self.surface_tiles.len() > 12 {
+            return Err(io::Error::other("At most twelve custom surfaces per map"));
         }
-        for (&idx, tile) in &self.wall_tiles {
-            if self.solids.get(idx).is_none_or(|s| s.collision_only) {
+        for (&idx, tile) in &self.surface_tiles {
+            if !self.solids.get(idx).is_some_and(SolidData::texturable) {
                 return Err(io::Error::other("Missing tile target"));
             }
-            wall_tile(tile)?;
+            surface_tile(tile)?;
         }
         if self.schema != SCHEMA {
             return Err(invalid(format!(
@@ -1733,7 +1753,7 @@ impl MapFile {
             signs: self.signs.clone(),
             fountains: self.fountains.clone(),
             murals: self.murals.clone(),
-            wall_tiles: self.wall_tiles.clone(),
+            surface_tiles: self.surface_tiles.clone(),
             spinners: Vec::new(),
             spin_epoch: 0,
         };

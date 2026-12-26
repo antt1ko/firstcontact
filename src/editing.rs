@@ -227,6 +227,7 @@ pub struct Patch {
     pub action: Option<Action>,
     pub site: Option<Vec3>,
     pub tile: Option<String>,
+    pub texture_index: Option<usize>,
     pub step: Option<i8>,
     pub material: Option<String>,
     pub height_m: Option<f32>,
@@ -482,7 +483,7 @@ impl EditorSession {
             .ok_or("Aim at a visible wall")?
             .clone();
         let mut new = old.clone();
-        let reset_tile = patch.material.is_some() && self.file.wall_tiles.contains_key(&i);
+        let reset_tile = patch.material.is_some() && self.file.surface_tiles.contains_key(&i);
         if let Some(material) = patch.material {
             new.color = material_color(&material)?;
             new.name = material;
@@ -497,9 +498,9 @@ impl EditorSession {
         if old == new && !reset_tile {
             return Err("No change to the selected wall".into());
         }
-        let tile = self.file.wall_tiles.get(&i).cloned();
+        let tile = self.file.surface_tiles.get(&i).cloned();
         if reset_tile {
-            self.file.wall_tiles.remove(&i);
+            self.file.surface_tiles.remove(&i);
         }
         self.file.solids[i] = new;
         let result = self
@@ -546,11 +547,31 @@ pub(super) struct Request {
     pub patch: Option<String>,
 }
 
+pub fn texture_target(
+    file: &MapFile,
+    eye: Vec3,
+    index: Option<usize>,
+    hit: Option<usize>,
+) -> Result<usize, String> {
+    let id = index
+        .or(hit)
+        .ok_or("Pin a surface or select a nearby solid ID")?;
+    let solid = file
+        .solids
+        .get(id)
+        .filter(|s| s.texturable())
+        .ok_or("Select a visible static solid")?;
+    if index.is_some() && solid.distance_to(eye) > 18. {
+        return Err("Select a surface within 18 m".into());
+    }
+    Ok(id)
+}
+
 fn set_tile(file: &mut MapFile, i: usize, value: Option<String>) {
     if let Some(t) = value {
-        file.wall_tiles.insert(i, t);
+        file.surface_tiles.insert(i, t);
     } else {
-        file.wall_tiles.remove(&i);
+        file.surface_tiles.remove(&i);
     }
 }
 
@@ -581,7 +602,7 @@ impl Change {
             add: vec![],
         };
         match entry {
-            UndoEntry::Tile(i, _) => out.tile = Some((*i, file.wall_tiles.get(i).cloned())),
+            UndoEntry::Tile(i, _) => out.tile = Some((*i, file.surface_tiles.get(i).cloned())),
             UndoEntry::Group(i, n) => {
                 out.group = Some((*i, if reverse { *n } else { 0 }, file.solids[*i..].to_vec()))
             }
@@ -593,7 +614,7 @@ impl Change {
             }
             UndoEntry::Patch(i, ..) => {
                 out.solid = Some((*i, file.solids[*i].clone()));
-                out.tile = Some((*i, file.wall_tiles.get(i).cloned()));
+                out.tile = Some((*i, file.surface_tiles.get(i).cloned()));
             }
             UndoEntry::Detail(_, plants, details, replaced) => {
                 out.plants = *plants;
@@ -744,19 +765,21 @@ impl Timeline {
                 s.history.push(UndoEntry::Transform(old));
             }
             s.file.to_range(s.level).map_err(|e| e.to_string())?
+        } else if let Some(tile) = patch.tile {
+            let hit = world
+                .ray(req.eye, req.forward, 250.)
+                .filter(|h| h.surface == req.surface)
+                .map(|h| h.surface);
+            let id = texture_target(&s.file, req.eye, patch.texture_index, hit)?;
+            let old = s.file.surface_tiles.insert(id, tile);
+            s.history.push(UndoEntry::Tile(id, old));
+            s.file.to_range(s.level).map_err(|e| e.to_string())?
         } else {
             let hit = world
                 .ray(req.eye, req.forward, 250.)
                 .filter(|h| h.surface == req.surface)
                 .ok_or("Surface changed. Pin again.")?;
-            if let Some(tile) = patch.tile {
-                if !s.file.solids.get(hit.surface).is_some_and(editable) {
-                    return Err("Pin an editable wall".into());
-                }
-                let old = s.file.wall_tiles.insert(hit.surface, tile);
-                s.history.push(UndoEntry::Tile(hit.surface, old));
-                s.file.to_range(s.level).map_err(|e| e.to_string())?
-            } else if patch.plant.is_some() || !patch.parts.is_empty() {
+            if patch.plant.is_some() || !patch.parts.is_empty() {
                 s.paint(hit, patch, world)?
             } else {
                 s.patch(hit.surface, patch, player, world)?

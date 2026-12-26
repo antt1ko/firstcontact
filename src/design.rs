@@ -255,7 +255,7 @@ impl Studio {
                     return Ok(());
                 }
             } else if patch.tile.is_some() {
-                label = format!("Texture wall #{surface}");
+                label = format!("Texture solid #{}", patch.texture_index.unwrap_or(surface));
             } else if let Some(plant) = &patch.plant {
                 label = format!("Plant {plant}")
             } else if !patch.parts.is_empty() {
@@ -391,8 +391,8 @@ fn nearby(file: &crate::sim::maps::MapFile, eye: Vec3) -> Value {
     let mut objects = Vec::new();
     for (i, s) in file.solids.iter().enumerate() {
         let d = eye.distance(Vec3::from_array(s.pos));
-        if d <= 18. && !s.collision_only {
-            objects.push((d,json!({"index":i,"indices":object_ids(file,i),"name":s.name,"pos":s.pos,"size":s.size,"rot":s.rot,"movable":movable(s),"wall":editable(s)})));
+        if s.distance_to(eye) <= 18. && !s.collision_only {
+            objects.push((s.distance_to(eye),json!({"index":i,"indices":object_ids(file,i),"name":s.name,"pos":s.pos,"size":s.size,"rot":s.rot,"movable":d<=18. && movable(s),"texturable":s.texturable(),"wall":editable(s)})));
         }
     }
     let mut models = Vec::new();
@@ -796,9 +796,7 @@ pub(in super::super) fn update(
     if let Some(r) = request {
         let change = match r.op.as_str() {
             "pin" | "inspect" | "nearby" => Ok(()),
-            "edit" | "stage" | "confirm" | "tile" | "clarify"
-                if r.selection != Some(studio.ticket) =>
-            {
+            "edit" | "stage" | "confirm" | "clarify" if r.selection != Some(studio.ticket) => {
                 Err("Stale selection. Inspect again.".into())
             }
             "clarify" if !studio.brief.is_empty() => {
@@ -813,22 +811,27 @@ pub(in super::super) fn update(
                 studio.brief.clear();
                 Ok(())
             }
-            "tile" if studio.target.is_some() => (|| {
-                let tile = r.message.ok_or("Missing JPEG")?;
-                crate::sim::maps::wall_tile(&tile).map_err(|e| e.to_string())?;
-                studio.preview = Some((
-                    Patch {
-                        tile: Some(tile),
-                        ..default()
-                    },
-                    None,
-                ));
+            "stage" if r.patch.as_ref().is_some_and(|p| p.tile.is_some()) => (|| {
+                let patch = r.patch.unwrap();
+                let eye = serde_json::from_value(studio.pose["eye"].clone())
+                    .map_err(|e| e.to_string())?;
+                let id = crate::net::editing::texture_target(
+                    &s.file,
+                    eye,
+                    patch.texture_index,
+                    studio.hit.map(|h| h.surface),
+                )?;
+                crate::sim::maps::surface_tile(patch.tile.as_deref().ok_or("Missing JPEG")?)
+                    .map_err(|e| e.to_string())?;
+                studio.preview = Some((patch, None));
                 studio.ticket += 1;
                 studio.brief.clear();
-                studio.status = "Custom wall tile / Enter apply / Esc cancel".into();
+                studio.status = format!(
+                    "Texture {} #{id} / Enter apply / Esc cancel",
+                    s.file.solids[id].name
+                );
                 Ok(())
             })(),
-            "tile" => Err("Pin an editable wall first".into()),
             "confirm" => {
                 if let Some((patch, _)) = studio.preview.take() {
                     studio.submit(
@@ -884,7 +887,7 @@ pub(in super::super) fn update(
                         };
                         json!({"site":plan.site,"parts":plan.parts.len(),"indices":indices})
                     } else if patch.tile.is_some() {
-                        json!({"tile":true})
+                        json!({"kind":"texture","index":patch.texture_index.or(studio.hit.map(|h|h.surface))})
                     } else {
                         json!(patch)
                     }
@@ -920,18 +923,23 @@ pub(in super::super) fn update(
             );
         }
     }
-    if let Some(i) = studio.target {
-        let wall = &s.file.solids[i];
+    let highlighted = studio
+        .preview
+        .as_ref()
+        .and_then(|(p, _)| p.texture_index)
+        .or(studio.target);
+    if let Some(i) = highlighted {
+        let solid = &s.file.solids[i];
         gizmos.cube(
             Transform {
-                translation: Vec3::from_array(wall.pos),
-                rotation: Quat::from_array(wall.rot),
-                scale: Vec3::from_array(wall.size) + Vec3::splat(0.012),
+                translation: Vec3::from_array(solid.pos),
+                rotation: Quat::from_array(solid.rot),
+                scale: Vec3::from_array(solid.size) + Vec3::splat(0.012),
             },
             Color::srgb(1., 0.65, 0.3),
         );
     }
-    if studio.target.is_none()
+    if highlighted.is_none()
         && let Some(hit) = studio.hit
     {
         gizmos.sphere(
