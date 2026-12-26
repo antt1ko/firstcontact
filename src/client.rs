@@ -345,6 +345,8 @@ struct RangeAudio(std::collections::HashMap<&'static str, Handle<AudioSource>>);
 
 const GRAVEL: [&str; 4] = ["gravel0.ogg", "gravel1.ogg", "gravel2.ogg", "gravel3.ogg"];
 const SPLASH: [&str; 4] = ["splash0.ogg", "splash1.ogg", "splash2.ogg", "splash3.ogg"];
+/// A jump landing in water: one whole plunge, not a footstep (#844).
+const PLUNGE: [&str; 2] = ["plunge0.ogg", "plunge1.ogg"];
 const BOARDS: [&str; 4] = ["boards0.ogg", "boards1.ogg", "boards2.ogg", "boards3.ogg"];
 const STONE: [&str; 4] = ["stone0.ogg", "stone1.ogg", "stone2.ogg", "stone3.ogg"];
 const STAIRS: [&str; 4] = ["stairs0.ogg", "stairs1.ogg", "stairs2.ogg", "stairs3.ogg"];
@@ -514,6 +516,7 @@ fn preload_audio(mut commands: Commands, assets: Res<AssetServer>) {
             .chain(GRAVEL)
             .chain(GRASS)
             .chain(SPLASH)
+            .chain(PLUNGE)
             .chain(BOARDS)
             .chain(STONE)
             .chain(STAIRS)
@@ -751,8 +754,9 @@ fn footstep_bank(map: &Range, feet: Vec3) -> Option<[&'static str; 4]> {
 
 fn surface_steps(map: &Range, feet: Vec3, surface: Option<&str>) -> Option<[&'static str; 4]> {
     Some(match surface {
-        // Temple's only walkable "bank" solids are the two mossy bridges.
-        Some("bank") if map.5.name == "temple" => return None,
+        // Temple's only walkable "bank" solids are the two timber footbridges;
+        // they creak underfoot like any boardwalk (#843).
+        Some("bank") if map.5.name == "temple" => BOARDS,
         Some("ground") if map.5.name == "temple" => LEAVES,
         Some("stair") if map.5.name == "waldau" => STAIRS,
         Some("water") => SPLASH,
@@ -803,6 +807,18 @@ fn hop_sounds(
         sound.speed = speed * pitch;
         sound
     };
+    if steps == SPLASH {
+        // Water is not a floor: kick off with an unpitched wading step, and
+        // land with a full plunge and the stride that follows it (#844).
+        // Pitching footstep splashes down made a jump sound strange.
+        if !landing {
+            return vec![cue(steps[index % 4], 0., 1., 0.75)];
+        }
+        return vec![
+            cue(PLUNGE[index % 2], 0., 1., 1.),
+            cue(steps[index % 4], 0.16, 1., 0.35),
+        ];
+    }
     if !landing {
         return vec![cue(steps[index % 4], 0., 1.08, 0.7)];
     }
@@ -811,7 +827,12 @@ fn hop_sounds(
         cue(steps[2 * (index % 2) + 1], 0.028, 0.91, 0.85),
     ];
     if let Some(h) = map.ray(feet + Vec3::Y * 0.1, Vec3::NEG_Y, 0.4) {
-        let (path, gain) = surface_cue(&h);
+        let (path, gain) = if h.name == "bank" && steps == BOARDS {
+            // A Temple footbridge deck: land on timber, not earth.
+            ("wood.ogg", 0.64)
+        } else {
+            surface_cue(&h)
+        };
         sounds.push(cue(path, 0.008, 0.72, 0.55 * gain));
     }
     sounds
@@ -3416,6 +3437,39 @@ mod tests {
     }
 
     #[test]
+    fn jumping_into_the_temple_stream_lands_with_a_plunge_not_pitched_steps() {
+        let file: sim::maps::MapFile =
+            serde_json::from_slice(&std::fs::read("assets/maps/temple.map.json").unwrap()).unwrap();
+        let map = file.to_range(Level::Castle).unwrap();
+        // Where #844 was reported, wading in the stream.
+        let feet = vec3(-17.04, map.surface_height(-17.04, 37.84).unwrap(), 37.84);
+        assert_eq!(footstep_bank(&map, feet), Some(SPLASH));
+        for index in 0..4 {
+            for distance in [0., 6.] {
+                let landing = hop_sounds(&map, feet, true, 0., distance, index);
+                assert_eq!(landing[0].path, PLUNGE[index % 2]);
+                assert!(landing.iter().all(|s| s.speed > 0.9), "pitched down");
+                // No earth or footstep thud stacked under the plunge.
+                assert!(
+                    landing
+                        .iter()
+                        .all(|s| SPLASH.contains(&s.path) || PLUNGE.contains(&s.path))
+                );
+                assert!(landing[1..].iter().all(|s| s.volume < landing[0].volume));
+                let takeoff = hop_sounds(&map, feet, false, 0., distance, index);
+                assert_eq!(takeoff.len(), 1);
+                assert!(SPLASH.contains(&takeoff[0].path));
+            }
+        }
+        for name in PLUNGE {
+            assert!(
+                std::path::Path::new("assets").join(name).is_file(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn crossing_a_bridge_uses_the_surface_above_the_creek() {
         let mut map = Range::layout();
         map.solids_mut().clear();
@@ -3464,18 +3518,26 @@ mod tests {
     }
 
     #[test]
-    fn temple_footbridges_are_silent_even_when_landing_over_the_water() {
+    fn temple_footbridges_sound_like_timber_even_when_landing_over_the_water() {
         let file: sim::maps::MapFile =
             serde_json::from_slice(&std::fs::read("assets/maps/temple.map.json").unwrap()).unwrap();
         let map = file.to_range(Level::Castle).unwrap();
         let feet = |x, z| vec3(x, map.surface_height(x, z).unwrap(), z);
         for deck in [feet(-24., 43.5), feet(27., 51.5)] {
             assert_eq!(map.ground_surface(deck), Some("bank"));
-            assert_eq!(footstep_bank(&map, deck), None);
+            // Walking and running over the deck creak like boards (#843).
+            assert_eq!(footstep_bank(&map, deck), Some(BOARDS));
             for distance in [0., 4.] {
-                for landing in [false, true] {
-                    assert!(hop_sounds(&map, deck, landing, 0., distance, 0).is_empty());
-                }
+                let takeoff = hop_sounds(&map, deck, false, 0., distance, 0);
+                assert_eq!(takeoff.len(), 1);
+                assert!(BOARDS.contains(&takeoff[0].path));
+                // A landing is both feet on the boards plus a timber thud,
+                // never the earth thud of a bank.
+                let landing = hop_sounds(&map, deck, true, 0., distance, 0);
+                let paths: Vec<_> = landing.iter().map(|s| s.path).collect();
+                assert_eq!(paths.len(), 3, "{paths:?}");
+                assert!(paths[..2].iter().all(|p| BOARDS.contains(p)), "{paths:?}");
+                assert_eq!(paths[2], "wood.ogg");
             }
         }
         assert_eq!(footstep_bank(&map, feet(15., 0.)), Some(LEAVES));
