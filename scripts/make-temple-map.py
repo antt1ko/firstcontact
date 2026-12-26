@@ -227,7 +227,35 @@ def ridge(u, v):
     return bank + rise * wobble
 
 
+# The distant pagodas (#842): plan (u, v), storeys, scale. Each stands on a
+# levelled stone terrace cut into its slope.
+PAGODAS = ((-40, 150, 5, 1.4), (120, 110, 3, 1.2), (130, -120, 5, 1.3), (-150, -60, 3, 1.3),
+           (-120, 135, 3, 1.1), (40, -160, 3, 1.2))
+TERRACE_HALF = 8.6  # level square round a pagoda (podium, steps and a margin), at scale 1
+TERRACE_BLEND = 10.0  # metres over which the terrace eases back into the slope
+
+
+def terrace(u, v):
+    """The pagoda whose terrace is nearest (u, v), as (weight, level, pagoda):
+    weight 1 on the level square, easing to 0 at its blend's edge."""
+    best = (0.0, 0.0, None)
+    for pg in PAGODAS:
+        pu, pv, _, s = pg
+        e = max(abs(u - pu), abs(v - pv)) - TERRACE_HALF * s
+        w = 1 - smoothstep(0.0, TERRACE_BLEND, e)
+        if w > best[0]:
+            best = (w, slope_height(pu, pv), pg)
+    return best
+
+
 def height(u, v):
+    """The slope's height with each pagoda's terrace levelled into it."""
+    h = slope_height(u, v)
+    w, level, _ = terrace(u, v)
+    return h * (1 - w) + level * w
+
+
+def slope_height(u, v):
     """Mossy ground. Inside the bounds it rolls gently above the stream
     surface; the pavilion clearing and the spawns are level."""
     h = 0.62 + 0.3 * math.sin(u / 13.0) * math.cos(v / 17.0) + 0.22 * math.sin((u + v) / 9.0)
@@ -1706,20 +1734,21 @@ for (pos, size) in (((-HALF - 0.5, 0), (1.0, 2 * HALF + 2)), ((HALF + 0.5, 0), (
 
 
 def pagoda(u, v, tiers, s):
+    """A detailed pagoda model on its levelled terrace, its steps turned
+    toward the garden."""
     x, z = W(u, v)
-    y = ground(u, v) - 0.5
-    w = 7.0 * s
-    for k in range(tiers):
-        body = w * (1 - 0.12 * k)
-        h = 3.2 * s
-        deco("box", (x, y + h / 2, z), (body, h, body), 0xA4423A if k == 0 else 0xB0503E, 0.8)
-        hip_tier(x, z, y + h, body / 2 + 1.8 * s, y + h + 1.1 * s, body / 2 - 0.4 * s, 0x4E5654, 0.4 * s)
-        y += h + 1.1 * s
-    deco("cylinder", (x, y + 2.5 * s, z), (0.35 * s, 5.0 * s, 0.35 * s), 0x8A7440, 0.4, 0.6)
+    # The model's front is local +Z; face the map centre, square to the terrace.
+    yaw = round(math.atan2(-x, -z) / (math.pi / 2)) * (math.pi / 2)
+    models.append({"name": f"pagoda{tiers}", "pos": [r4(x), r4(ground(u, v)), r4(z)], "rot": yaw_q(yaw),
+                   "scale": [r4(s)] * 3})
 
 
-for (u, v, tiers, s) in ((-40, 150, 5, 1.4), (120, 110, 3, 1.2), (130, -120, 5, 1.3), (-150, -60, 3, 1.3),
-                         (-120, 135, 3, 1.1), (40, -160, 3, 1.2)):
+def on_terrace(u, v, margin=2.0):
+    """Whether (u, v) is on, or within `margin` of, a pagoda's level square."""
+    return any(max(abs(u - pu), abs(v - pv)) < TERRACE_HALF * s + margin for (pu, pv, _, s) in PAGODAS)
+
+
+for (u, v, tiers, s) in PAGODAS:
     pagoda(u, v, tiers, s)
 # Blossom on the slopes and forest on the far ridges.
 r = rand_stream(1750)
@@ -1749,8 +1778,11 @@ while placed < 240:
         continue
     x, z = W(u, v)
     s = 1.0 + 0.7 * r()
-    scenery.append({"name": "fir" if placed % 3 else "pine", "pos": [r4(x), r4(ground(u, v) - 0.3), r4(z)],
-                    "rot": yaw_q(placed * 0.7), "scale": [r4(s)] * 3})
+    # No tree grows through a pagoda or its terrace. (The draw is kept, so
+    # the rest of the forest stays where it was.)
+    if not on_terrace(u, v):
+        scenery.append({"name": "fir" if placed % 3 else "pine", "pos": [r4(x), r4(ground(u, v) - 0.3), r4(z)],
+                        "rot": yaw_q(placed * 0.7), "scale": [r4(s)] * 3})
     placed += 1
 # Stagger dark evergreen silhouettes on the near and middle slopes.
 # Distant spires remain visible between the stands through the valley haze.
