@@ -591,7 +591,7 @@ pub(super) fn receive(
 #[derive(Default)]
 pub(super) struct Live {
     pub owner: Option<u64>,
-    history: Vec<UndoEntry>,
+    history: Vec<(usize, UndoEntry)>,
     last: Option<std::time::Instant>,
 }
 impl Live {
@@ -656,7 +656,12 @@ impl Live {
             };
             (result, s.history.pop().ok_or("No change")?)
         } else {
-            let last = self.history.last().ok_or("Nothing to undo")?.clone();
+            let (surface, last) = self.history.last().ok_or("Nothing to undo")?.clone();
+            if surface != req.surface
+                || matches!(&last,UndoEntry::Detail(point,..) if !world.ray(req.eye,req.forward,250.).is_some_and(|h|h.point.distance(*point)<0.05))
+            {
+                return Err("The latest edit belongs to another pin.".into());
+            }
             s.history.push(last.clone());
             (
                 s.undo()
@@ -684,11 +689,12 @@ impl Live {
             if self.history.len() >= 64 {
                 self.history.remove(0);
             }
-            self.history.push(entry);
+            self.history.push((req.surface, entry));
         }
         use sha2::Digest;
         *revision = sha2::Sha256::digest(&layout).into();
         *bytes = layout.into();
+        built.4 = Some(*revision);
         preserve(world, &mut built);
         *world = built;
         Ok(data)

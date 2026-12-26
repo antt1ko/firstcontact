@@ -8099,6 +8099,11 @@ mod tests {
         // The Ready message crosses TCP after connect returns. Don't edit
         // until the newcomer has a seat on the old revision.
         pump(&mut a, &mut b, &mut ma, &mut mb, &mut pa, &mut pb, 10);
+        a.propose(ma.4.unwrap(), eye, aim, wall.surface + 1, None)
+            .unwrap();
+        pump(&mut a, &mut b, &mut ma, &mut mb, &mut pa, &mut pb, 25);
+        assert!(a.edit_error().unwrap().contains("pin"));
+        assert_eq!(mb.0[wall.surface].name, "wood");
         a.propose(ma.4.unwrap(), eye, aim, wall.surface, None)
             .unwrap();
         pump(&mut a, &mut b, &mut ma, &mut mb, &mut pa, &mut pb, 30);
@@ -9588,8 +9593,8 @@ mod tests {
         let encoded =
             transport::encode(&transport::Reply::Welcome(Level::Embassy, 3, revision)).unwrap();
         assert!(
-            encoded.starts_with(b"FC64"),
-            "expected FC64 tag, got {:?}",
+            encoded.starts_with(b"FC65"),
+            "expected FC65 tag, got {:?}",
             &encoded[..4.min(encoded.len())]
         );
         match transport::decode::<transport::Reply>(&encoded).unwrap() {
@@ -9611,7 +9616,7 @@ mod tests {
             b"FC29", b"FC30", b"FC31", b"FC32", b"FC33", b"FC34", b"FC35", b"FC36", b"FC37",
             b"FC38", b"FC39", b"FC40", b"FC41", b"FC42", b"FC43", b"FC44", b"FC45", b"FC46",
             b"FC47", b"FC48", b"FC49", b"FC50", b"FC51", b"FC52", b"FC53", b"FC54", b"FC55",
-            b"FC56", b"FC57", b"FC58", b"FC59", b"FC60", b"FC61", b"FC62", b"FC63",
+            b"FC56", b"FC57", b"FC58", b"FC59", b"FC60", b"FC61", b"FC62", b"FC63", b"FC64",
         ] {
             let mut legacy = tag.to_vec();
             legacy.extend_from_slice(&[0; 8]);

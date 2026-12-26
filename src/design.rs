@@ -147,7 +147,9 @@ impl Default for Studio {
             poll: Instant::now(),
             pending: None,
             online: false,
-            ticket: 0,
+            // The same adapter may reconnect to another game. Stay within JS safe integers.
+            ticket: getrandom::u64().unwrap_or_else(|_| std::process::id() as u64)
+                & ((1 << 52) - 1),
             target: None,
             revision: None,
             hit: None,
@@ -366,7 +368,7 @@ pub(in super::super) fn update(
                 editor.designing = false;
                 editor.open = false;
             }
-            studio.status = "Live for everyone  /  Ctrl+Z undo last server edit".into();
+            studio.status = "Live for everyone  /  Ctrl+Z undo at this pin".into();
             request = id.map(|id| Request {
                 id,
                 op: "inspect".into(),
@@ -375,6 +377,14 @@ pub(in super::super) fn update(
                 message: None,
             });
         }
+    }
+    if studio.online && studio.pending.is_none() && editor.designing && map.4 != studio.revision {
+        // A late server update invalidates a timed-out selection, including its draft.
+        editor.session = None;
+        editor.designing = false;
+        editor.open = false;
+        studio.target = None;
+        studio.hit = None;
     }
     if studio.pending.is_none() && request.is_none() {
         request = studio.receive();

@@ -168,7 +168,10 @@ def local_rpc(op, **fields):
         nonce = next(ids)
         request, reply = directory / "request", directory / "reply"
         tmp = directory / "request.tmp"
-        tmp.write_text(json.dumps(dict(id=nonce, op=op, **fields), allow_nan=False))
+        data = json.dumps(dict(id=nonce, op=op, **fields), allow_nan=False).encode()
+        if len(data) > 4096:
+            return {"error": "Split this request into smaller edits"}
+        tmp.write_bytes(data)
         tmp.replace(request)
         deadline = time.monotonic() + (30 if op == "pin" else 4)
         try:
