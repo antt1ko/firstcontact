@@ -396,6 +396,8 @@ fn olive_scope() -> Vec<Part> {
 /// Where the M24's bolt turns and slides: on the bore axis, under the
 /// handle (#539).
 pub const BOLT_PIVOT: Vec3 = vec3(0., -0.07, -0.31);
+/// The bolt knob's centre, relative to [`BOLT_PIVOT`] with the bolt closed.
+pub const BOLT_KNOB: Vec3 = vec3(0.062, -0.004, 0.);
 
 /// The parts that move when the bolt is worked, around [`BOLT_PIVOT`]: the
 /// handle and its knob on the right. Only the M24 has any.
@@ -405,7 +407,7 @@ pub fn bolt(look: Look) -> Vec<Part> {
             across(0.0045, 0.05, [0.035, 0., 0.], Tone::Metal),
             Part {
                 shape: Shape::Ball(0.009),
-                at: vec3(0.062, -0.004, 0.),
+                at: BOLT_KNOB,
                 turn: Quat::IDENTITY,
                 tone: Tone::Metal,
             },
@@ -426,6 +428,13 @@ pub fn bolt_stroke(t: f32) -> (f32, f32) {
     let lift = 1.05 * (ease(0.06, 0.17) - ease(0.6, 0.7));
     let slide = 0.085 * (ease(0.18, 0.3) - ease(0.45, 0.58));
     (lift, slide)
+}
+
+/// Where the M24's bolt knob is `t` of the way through its cycle, in the
+/// rifle's space, as [`work_bolts`] poses it.
+pub fn bolt_knob(t: f32) -> Vec3 {
+    let (lift, slide) = bolt_stroke(t);
+    BOLT_PIVOT + Vec3::Z * slide + Quat::from_rotation_z(lift) * BOLT_KNOB
 }
 
 /// Marks the moving bolt of a rifle look, posed by [`work_bolts`].
