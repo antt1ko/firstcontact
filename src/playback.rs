@@ -237,10 +237,10 @@ impl Playback {
 }
 
 /// Server ticks of history the killcam keeps: its replay and the pause
-/// before it, with a margin (#252).
-pub const RECORDED_TICKS: u64 = 640;
+/// before it, with a margin (#252, #872).
+pub const RECORDED_TICKS: u64 = 768;
 
-/// The last ten seconds of every soldier's pose, the player's own included,
+/// The last twelve seconds of every soldier's pose, the player's own included,
 /// and of every shot, for the killcam (#252).
 #[derive(Default)]
 pub struct Recording {
@@ -606,7 +606,7 @@ mod tests {
     }
 
     #[test]
-    fn the_recording_keeps_ten_seconds_and_finds_the_last_death() {
+    fn the_recording_keeps_twelve_seconds_and_finds_the_last_death() {
         let pose = |tick: u64, alive| Pose {
             id: 7,
             hp: if alive { 100 } else { 0 },

@@ -1,5 +1,5 @@
 //! Killcam (#252): after a rifle or grenade kill, the camera replays the
-//! last five seconds from the killer's eyes, with their crosshair, name,
+//! last eight seconds from the killer's eyes (#872), with their crosshair, name,
 //! weapon and the hits that brought you down, and their health and rounds
 //! left as the replay runs (#341), which the bottom-right health and ammo
 //! HUD show too (#414). A fall, a team switch or your own grenade has
@@ -18,8 +18,9 @@ use bevy::prelude::*;
 
 /// Seconds of the death view before the replay starts.
 pub const DELAY: f32 = 1.5;
-/// Seconds replayed up to the fatal tick, and after it.
-pub const LEAD: f32 = 5.;
+/// Seconds replayed up to the fatal tick, and after it. Eight seconds of
+/// lead-up (#872) show how the killer found you, not only the last burst.
+pub const LEAD: f32 = 8.;
 pub const TAIL: f32 = 0.5;
 /// Seconds to wait past [`DELAY`] for the kill report before giving up.
 const KILL_WAIT: f32 = 1.;
@@ -726,10 +727,10 @@ mod tests {
     /// Player 1 dies at tick 1000 to player 2, who walked along X.
     fn recording() -> Recording {
         let mut r = Recording::default();
-        for tick in 600..1100 {
+        for tick in 300..1100 {
             let poses = vec![
                 pose(1, tick < 1000, 0.),
-                pose(2, true, (tick - 600) as f32 * 0.01),
+                pose(2, true, (tick as f32 - 600.) * 0.01),
             ];
             r.push(tick, poses);
         }
@@ -801,7 +802,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rifle_kill_replays_the_last_five_seconds_and_counts_the_killers_hits() {
+    fn a_rifle_kill_replays_the_last_eight_seconds_and_counts_the_killers_hits() {
         let rifle = Cause::Rifle {
             weapon: "M16A4".into(),
             headshot: false,
@@ -812,8 +813,8 @@ mod tests {
         assert_eq!(replay.weapon, "M16A4");
         // The hit before the window and the other shooter's hit don't count.
         assert_eq!((replay.hits, replay.damage), (2, 110));
-        assert_eq!(replay.tick(0.), 1000. - 320.);
-        assert_eq!(Replay::length(), 352);
+        assert_eq!(replay.tick(0.), 1000. - 512.);
+        assert_eq!(Replay::length(), 544);
         let grenade = replay_of(Cause::Grenade).unwrap();
         assert_eq!(grenade.weapon, "Grenade");
     }
@@ -821,7 +822,7 @@ mod tests {
     #[test]
     fn the_panel_follows_the_killers_health_and_rounds_through_the_replay() {
         let mut recorded = Recording::default();
-        for tick in 600..1100u64 {
+        for tick in 300..1100u64 {
             let mut killer = pose(2, true, 0.);
             killer.hp = if tick < 900 { 100 } else { 64 };
             // Five shots in the last half second before the kill.
@@ -854,7 +855,7 @@ mod tests {
     fn the_hud_shows_the_killers_health_and_magazine_through_the_replay() {
         use crate::sim::RifleVariant::{Marksman, Service};
         let mut recorded = Recording::default();
-        for tick in 600..1100u64 {
+        for tick in 300..1100u64 {
             let mut killer = pose(2, true, 0.);
             killer.hp = if tick < 900 { 100 } else { 64 };
             killer.ammo = if tick < 950 { 20 } else { 17 };
@@ -904,7 +905,7 @@ mod tests {
 
         // A killer who fired no rifle in the window shows their health only.
         let mut quiet = Recording::default();
-        for tick in 600..1100u64 {
+        for tick in 300..1100u64 {
             quiet.push(tick, vec![pose(1, tick < 1000, 5.), pose(2, true, 0.)]);
         }
         let replay = super::replay(&kill(2, rifle), 1, &quiet, None).unwrap();
@@ -921,7 +922,7 @@ mod tests {
     /// `down`; player 1 dies at tick 1000.
     fn aimed(aim_from: u64, down: u64) -> Recording {
         let mut r = Recording::default();
-        for tick in 600..1100u64 {
+        for tick in 300..1100u64 {
             let mut killer = pose(2, tick < down, 0.);
             killer.aiming = tick >= aim_from;
             r.push(tick, vec![pose(1, tick < 1000, 5.), killer]);
@@ -1027,6 +1028,44 @@ mod tests {
 
     fn replay_of(cause: Cause) -> Option<Replay> {
         replay(&kill(2, cause), 1, &recording(), None)
+    }
+
+    #[test]
+    fn the_replay_runs_three_seconds_longer_and_its_history_lasts_to_the_end() {
+        // #872: eight seconds up to the kill and half a second after it.
+        assert_eq!(Replay::length() as f32 * DT, 8.5);
+        // The replay starts as late as the kill report allows, while the
+        // recording keeps taking live snapshots and trimming old ones.
+        let death = 5000u64;
+        let late = ((DELAY + KILL_WAIT) / DT).round() as u64;
+        let mut recording = Recording::default();
+        let x = |tick: u64| tick as f32 * 0.01;
+        let push = |recording: &mut Recording, tick: u64| {
+            recording.push(
+                tick,
+                vec![pose(1, tick < death, 0.), pose(2, true, x(tick))],
+            );
+        };
+        for tick in 0..=death + late {
+            push(&mut recording, tick);
+        }
+        let rifle = Cause::Rifle {
+            weapon: "M16A4".into(),
+            headshot: false,
+            wallbang: false,
+        };
+        let replay = replay(&kill(2, rifle), 1, &recording, None).unwrap();
+        let start = replay.tick(0.) as u64;
+        assert_eq!(start, death - 512);
+        for step in 0..=Replay::length() {
+            let tick = start + step;
+            let killer = recording.at(tick as f64)[1];
+            assert!(
+                (killer.feet.x - x(tick)).abs() < 1e-3,
+                "tick {tick} trimmed before it was replayed"
+            );
+            push(&mut recording, death + late + step + 1);
+        }
     }
 
     #[test]
