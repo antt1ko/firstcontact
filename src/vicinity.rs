@@ -1,4 +1,4 @@
-//! Small, deterministic prefabs. Only a proposed site crosses the network.
+//! Revision-scoped geometry operations and local placement shortcuts.
 //! The server constructs the actual geometry and checks clearance again.
 use super::{EditorSession, Range, SolidData};
 use bevy::prelude::*;
@@ -9,12 +9,48 @@ use serde::{Deserialize, Serialize};
 pub enum Action {
     Building,
     Chair,
-    MoveChair { right_m: f32, index: Option<usize> },
+    Transform {
+        indices: Vec<usize>,
+        #[serde(default)]
+        translation: Vec3,
+        #[serde(default)]
+        yaw_deg: f32,
+        #[serde(default = "unit")]
+        scale: f32,
+        #[serde(default)]
+        camera_relative: bool,
+    },
+    Create {
+        boxes: Vec<Block>,
+    },
+}
+
+fn unit() -> f32 {
+    1.
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Block {
+    center: Vec3,
+    size: Vec3,
+    material: String,
+    #[serde(default)]
+    yaw_deg: f32,
+}
+
+pub fn movable(s: &SolidData) -> bool {
+    !s.collision_only
+        && !matches!(
+            s.name.as_str(),
+            "ground" | "lawn" | "asphalt" | "gravel" | "bank" | "trunk" | "moving plate" | "board"
+        )
 }
 
 pub struct Plan {
+    pub indices: Vec<usize>,
     pub start: usize,
-    pub replace: usize,
+
     pub parts: Vec<SolidData>,
     pub site: Vec3,
 }
@@ -114,38 +150,105 @@ impl EditorSession {
         action: &Action,
         site: Option<Vec3>,
     ) -> Result<Plan, String> {
-        let forward = dir
-            .with_y(0.)
-            .try_normalize()
-            .ok_or("Look toward the horizon")?;
-        let right = forward.cross(Vec3::Y);
+        let start = self.file.solids.len();
+        let fixed = site;
         let big = matches!(action, Action::Building);
-        let mut start = self.file.solids.len();
-        let mut replace = 0;
-        let mut fixed = site;
-        if let Action::MoveChair { right_m, index } = action {
-            if !(0.01..=5.).contains(&right_m.abs()) {
-                return Err("Move by 1 cm to 5 m".into());
+        let forward = dir.with_y(0.).try_normalize();
+        let check = |p: Vec3| p.is_finite() && p.distance(eye) <= 18.;
+        match action {
+            Action::Transform {
+                indices,
+                translation,
+                yaw_deg,
+                scale,
+                camera_relative,
+            } => {
+                if indices.is_empty()
+                    || indices.len() > 32
+                    || indices
+                        .iter()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len()
+                        != indices.len()
+                    || !translation.is_finite()
+                    || translation.length() > 12.
+                    || !yaw_deg.is_finite()
+                    || !(0.1..=4.).contains(scale)
+                {
+                    return Err(
+                        "Select 1–32 distinct solid IDs, translate up to 12 m and scale by 0.1–4"
+                            .into(),
+                    );
+                }
+                let delta = if *camera_relative {
+                    let f = forward.ok_or("Look toward the horizon")?;
+                    f.cross(Vec3::Y) * translation.x + Vec3::Y * translation.y + f * translation.z
+                } else {
+                    *translation
+                };
+                let mut parts = Vec::new();
+                let mut center = Vec3::ZERO;
+                for &i in indices {
+                    let s = self
+                        .file
+                        .solids
+                        .get(i)
+                        .filter(|s| movable(s) && check(s.pos.into()))
+                        .ok_or("Select nearby movable solids from this revision")?;
+                    center += Vec3::from_array(s.pos);
+                    parts.push(s.clone());
+                }
+                center /= parts.len() as f32;
+                let rot = Quat::from_rotation_y(yaw_deg.to_radians());
+                for part in &mut parts {
+                    let pos = center + delta + rot * (Vec3::from_array(part.pos) - center) * *scale;
+                    if !check(pos) {
+                        return Err("Keep the selection within 18 m".into());
+                    }
+                    part.pos = pos.to_array();
+                    part.rot = (rot * Quat::from_array(part.rot)).to_array();
+                    part.size = (Vec3::from_array(part.size) * *scale).to_array();
+                }
+                return Ok(Plan {
+                    indices: indices.clone(),
+                    start,
+                    parts,
+                    site: center + delta,
+                });
             }
-            let hit = world.ray(eye, dir, 18.).map(|h| h.surface);
-            let mut candidates = self.file.solids.windows(6).enumerate().filter(|(i, g)| {
-                g[0].name == "chair"
-                    && g[1..].iter().all(|p| p.name == "chair_part")
-                    && index.is_none_or(|id| id == *i)
-                    && Vec3::from_array(g[0].pos).distance(eye) <= 18.
-            });
-            let (idx, g) = candidates
-                .clone()
-                .find(|(i, _)| hit.is_some_and(|h| (*i..*i + 6).contains(&h)))
-                .or_else(|| {
-                    let one = candidates.next()?;
-                    candidates.next().is_none().then_some(one)
-                })
-                .ok_or("Aim at one nearby editable chair or specify its index")?;
-            start = idx;
-            replace = 6;
-            fixed = Some(Vec3::from_array(g[0].pos) - Vec3::Y * 0.45 + right * *right_m);
+            Action::Create { boxes } => {
+                if boxes.is_empty() || boxes.len() > 32 {
+                    return Err("Create 1–32 solids".into());
+                }
+                let mut parts = vec![];
+                for b in boxes {
+                    if !check(b.center)
+                        || !b.size.is_finite()
+                        || b.size.min_element() < 0.01
+                        || b.size.max_element() > 12.
+                        || !b.yaw_deg.is_finite()
+                    {
+                        return Err("Use dimensions 0.01–12 m and centers within 18 m".into());
+                    }
+                    let mut part = piece(
+                        &b.material,
+                        b.center,
+                        b.size,
+                        super::material_color(&b.material)?,
+                    );
+                    part.rot = Quat::from_rotation_y(b.yaw_deg.to_radians()).to_array();
+                    parts.push(part);
+                }
+                return Ok(Plan {
+                    indices: vec![],
+                    start,
+                    parts,
+                    site: boxes[0].center,
+                });
+            }
+            Action::Chair | Action::Building => {}
         }
+        let forward = forward.ok_or("Look toward the horizon")?;
         let radius = if big { 3.8 } else { 0.32 };
         let height = if big { 3.3 } else { 1. };
         let valid = |p: Vec3| {
@@ -164,10 +267,7 @@ impl EditorSession {
             {
                 return false;
             }
-            if world.0.iter().enumerate().any(|(i, s)| {
-                if (start..start + replace).contains(&i) {
-                    return false;
-                }
+            if world.0.iter().any(|s| {
                 let extent = Mat3::from_quat(s.pose.rotation).abs() * s.size * 0.5;
                 let d = (s.pose.translation - (p + Vec3::Y * (height + 0.025) * 0.5)).abs();
                 d.cmplt(extent + vec3(radius, (height - 0.025) * 0.5, radius))
@@ -234,8 +334,9 @@ impl EditorSession {
             chair(base)
         };
         Ok(Plan {
+            indices: vec![],
             start,
-            replace,
+
             parts,
             site: base,
         })

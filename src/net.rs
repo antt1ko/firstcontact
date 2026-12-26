@@ -8161,6 +8161,32 @@ mod tests {
             assert_eq!(ma.4, mb.4);
         }
         assert_eq!(mb.0[wall.surface].name, "wall", "{:?}", a.edit_error());
+        // A sparse selection must never replace the unselected solid between its IDs.
+        let n = a.editor_session().unwrap().file.solids.len();
+        let create: editing::Patch = serde_json::from_value(serde_json::json!({
+            "action":{"kind":"create","boxes":[
+                {"center":[2,1,-2],"size":[0.2,2,0.2],"material":"wood"},
+                {"center":[3,1,-2],"size":[0.2,2,0.2],"material":"metal"},
+                {"center":[4,1,-2],"size":[0.2,2,0.2],"material":"wood"}
+            ]},"site":[2,1,-2]
+        }))
+        .unwrap();
+        let transform: editing::Patch = serde_json::from_value(serde_json::json!({
+            "action":{"kind":"transform","indices":[n,n+2],"translation":[0,0,-1]},
+            "site":[3,1,-3]
+        }))
+        .unwrap();
+        for change in [create, transform] {
+            a.propose(ma.4.unwrap(), eye, aim, wall.surface, Some(change))
+                .unwrap();
+            pump(&mut a, &mut b, &mut ma, &mut mb, &mut pa, &mut pb, 30);
+            assert_eq!(a.edit_error(), None);
+            assert_eq!(ma.4, mb.4);
+        }
+        assert_eq!(
+            [n, n + 1, n + 2].map(|i| mb.0[i].pose.translation.z),
+            [-3., -2., -3.]
+        );
         a.say("/edit off".into());
         b.say("/edit on".into());
         pump(&mut a, &mut b, &mut ma, &mut mb, &mut pa, &mut pb, 24);

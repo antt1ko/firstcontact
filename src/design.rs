@@ -4,7 +4,7 @@ use super::super::{Controls, browser, main_menu, settings};
 use super::{EditorSession, LevelEditor, Player, Range};
 use crate::net::{
     Client,
-    editing::{Action, Live, Patch, Plan, editable},
+    editing::{Action, Live, Patch, Plan, editable, movable},
 };
 use crate::sim::Hit;
 use bevy::{input::keyboard::KeyboardInput, prelude::*};
@@ -37,27 +37,6 @@ fn quick(text: &str, current: f32) -> Option<Patch> {
         | ["add", "a", "new", "building", "nearby"]
         | ["add", "a", "building", "nearby"] => Some(Action::Building),
         ["add", "a", "chair"] | ["add", "a", "chair", "nearby"] => Some(Action::Chair),
-        [
-            "move",
-            "the" | "this",
-            "chair",
-            amount,
-            unit @ ("cm" | "m"),
-            "to",
-            "the",
-            side @ ("left" | "right"),
-        ] => {
-            let distance = amount.parse::<f32>().ok()?;
-            if !distance.is_finite() || distance <= 0. {
-                return None;
-            }
-            Some(Action::MoveChair {
-                right_m: distance
-                    * if *unit == "cm" { 0.01 } else { 1. }
-                    * if *side == "left" { -1. } else { 1. },
-                index: None,
-            })
-        }
         _ => None,
     };
     if action.is_some() {
@@ -258,7 +237,8 @@ impl Studio {
                 label = match action {
                     Action::Building => "Add guardhouse",
                     Action::Chair => "Add chair",
-                    Action::MoveChair { .. } => "Move chair",
+                    Action::Transform { .. } => "Transform selection",
+                    Action::Create { .. } => "Add geometry",
                 }
                 .into();
                 let plan = s.plan(map, eye, dir, action, patch.site)?;
@@ -343,12 +323,76 @@ impl Studio {
     }
 }
 
+fn object_ids(file: &crate::sim::maps::MapFile, i: usize) -> Vec<usize> {
+    let s = &file.solids[i];
+    if s.name == "chair"
+        && file
+            .solids
+            .get(i + 1..i + 6)
+            .is_some_and(|group| group.iter().all(|p| p.name == "chair_part"))
+    {
+        (i..i + 6).collect()
+    } else {
+        vec![i]
+    }
+}
+
+// Local shorthand only. Connected agents can select arbitrary sets of solid IDs.
+fn relative_move(line: &str, s: &EditorSession, eye: Vec3, hit: Option<usize>) -> Option<Patch> {
+    let line = line.trim().trim_end_matches('.').to_ascii_lowercase();
+    let words = line.split_whitespace().collect::<Vec<_>>();
+    let [
+        "move",
+        "the" | "this",
+        noun,
+        amount,
+        unit @ ("cm" | "m"),
+        "to",
+        "the",
+        side @ ("left" | "right"),
+    ] = words.as_slice()
+    else {
+        return None;
+    };
+    let d = amount.parse::<f32>().ok()?;
+    if !d.is_finite() || d <= 0. {
+        return None;
+    }
+    let mut ids = s
+        .file
+        .solids
+        .iter()
+        .enumerate()
+        .filter(|(_, part)| {
+            part.name == *noun && movable(part) && Vec3::from_array(part.pos).distance(eye) <= 18.
+        })
+        .map(|(i, _)| object_ids(&s.file, i));
+    let indices = ids
+        .clone()
+        .find(|group| hit.is_some_and(|i| group.contains(&i)))
+        .or_else(|| {
+            let one = ids.next()?;
+            ids.next().is_none().then_some(one)
+        })?;
+    let dx = d * if *unit == "cm" { 0.01 } else { 1. } * if *side == "left" { -1. } else { 1. };
+    Some(Patch {
+        action: Some(Action::Transform {
+            indices,
+            translation: Vec3::X * dx,
+            yaw_deg: 0.,
+            scale: 1.,
+            camera_relative: true,
+        }),
+        ..default()
+    })
+}
+
 fn nearby(file: &crate::sim::maps::MapFile, eye: Vec3) -> Value {
     let mut objects = Vec::new();
     for (i, s) in file.solids.iter().enumerate() {
         let d = eye.distance(Vec3::from_array(s.pos));
-        if d <= 18. && s.name != "chair_part" && !s.collision_only {
-            objects.push((d,json!({"index":i,"name":s.name,"pos":s.pos,"size":s.size,"movable":s.name=="chair","wall":editable(s)})));
+        if d <= 18. && !s.collision_only {
+            objects.push((d,json!({"index":i,"indices":object_ids(file,i),"name":s.name,"pos":s.pos,"size":s.size,"rot":s.rot,"movable":movable(s),"wall":editable(s)})));
         }
     }
     let mut models = Vec::new();
@@ -425,7 +469,7 @@ pub(in super::super) fn setup(mut commands: Commands) {
         });
 }
 fn view(map: &Range, player: &Player, origin: Vec3, dir: Vec3, hit: Option<Hit>) -> Value {
-    json!({"map":map.5.name,"revision":map.4.or_else(||crate::sim::maps::revision(map.3).ok()),"feet":player.feet.to_array(),"eye":origin.to_array(),
+    json!({"hit_index":hit.map(|h|h.surface),"map":map.5.name,"revision":map.4.or_else(||crate::sim::maps::revision(map.3).ok()),"feet":player.feet.to_array(),"eye":origin.to_array(),
                 "forward":dir.to_array(),"hit":hit.map(|h|json!({"point":h.point.to_array(),"normal":h.normal.to_array(),"surface":h.name,"distance_m":origin.distance(h.point)}))})
 }
 
@@ -684,7 +728,7 @@ pub(in super::super) fn update(
             studio.profile = (studio.profile + 1) % studio.profiles.len();
             studio.ticket += 1;
             studio.brief.clear();
-            studio.status = "Profile changed. Free text sends request + pose + wall.".into();
+            studio.status = "Profile changed. Sends brief, pose and nearby geometry.".into();
         } else if shortcut && keys.just_pressed(KeyV) {
             if let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
                 append_text(&mut studio.line, &text);
@@ -723,7 +767,15 @@ pub(in super::super) fn update(
             if let Some(edit) = quick(
                 &studio.line,
                 studio.target.map_or(0., |i| s.file.solids[i].size[1]),
-            ) {
+            )
+            .or_else(|| {
+                relative_move(
+                    &studio.line,
+                    s,
+                    serde_json::from_value(studio.pose["eye"].clone()).ok()?,
+                    studio.hit.map(|h| h.surface),
+                )
+            }) {
                 if let Err(e) =
                     studio.submit(link.as_deref_mut(), s, &mut map, &player, Some(edit), None)
                 {
@@ -744,7 +796,7 @@ pub(in super::super) fn update(
     if let Some(r) = request {
         let change = match r.op.as_str() {
             "pin" | "inspect" | "nearby" => Ok(()),
-            "edit" | "undo" | "confirm" | "tile" | "clarify"
+            "edit" | "stage" | "confirm" | "tile" | "clarify"
                 if r.selection != Some(studio.ticket) =>
             {
                 Err("Stale selection. Inspect again.".into())
@@ -791,14 +843,21 @@ pub(in super::super) fn update(
                     Err("No pending preview".into())
                 }
             }
-            "edit"
+            "edit" | "stage"
                 if r.patch
                     .as_ref()
                     .is_some_and(|p| p.site.is_some() || p.tile.is_some()) =>
             {
                 Err("Stage this change first".into())
             }
-            "edit" if r.patch.is_some() => studio.submit(
+            "stage" if r.patch.as_ref().is_some_and(|p| p.action.is_none()) => {
+                studio.preview = Some((r.patch.unwrap(), None));
+                studio.ticket += 1;
+                studio.brief.clear();
+                studio.status = "Pending surface edit / Enter apply / Esc cancel".into();
+                Ok(())
+            }
+            "stage" | "edit" if r.patch.is_some() => studio.submit(
                 link.as_deref_mut(),
                 s,
                 &mut map,
@@ -806,7 +865,6 @@ pub(in super::super) fn update(
                 r.patch,
                 Some(r.id),
             ),
-            "undo" => studio.submit(link.as_deref_mut(), s, &mut map, &player, None, Some(r.id)),
             _ => Err("Unknown design request".into()),
         };
         let response = match change {
@@ -817,9 +875,25 @@ pub(in super::super) fn update(
                 json!({"error":e})
             }
             Ok(()) => {
-                let mut result = json!({"selection":studio.ticket,"timeline":{"steps":studio.log,"cursor":studio.cursor},
-                "preview":studio.preview.as_ref().map(|(_,plan)|plan.as_ref().map_or(json!({"tile":true}),|p|json!({"site":p.site,"parts":p.parts.len()}))),"pose":studio.pose,"profile":studio.profile,"index":studio.target,
-                "solid":studio.target.and_then(|i|s.file.solids.get(i)),"brief":studio.brief});
+                let preview = studio.preview.as_ref().map(|(patch, plan)| {
+                    if let Some(plan) = plan {
+                        let indices = if plan.indices.is_empty() {
+                            (plan.start..plan.start + plan.parts.len()).collect::<Vec<_>>()
+                        } else {
+                            plan.indices.clone()
+                        };
+                        json!({"site":plan.site,"parts":plan.parts.len(),"indices":indices})
+                    } else if patch.tile.is_some() {
+                        json!({"tile":true})
+                    } else {
+                        json!(patch)
+                    }
+                });
+                let mut result = json!({
+                   "selection":studio.ticket, "timeline":{"steps":studio.log,"cursor":studio.cursor},
+                   "preview":preview, "pose":studio.pose, "profile":studio.profile,
+                   "index":studio.target, "solid":studio.target.and_then(|i|s.file.solids.get(i)), "brief":studio.brief
+                });
                 if r.op == "nearby"
                     && let Ok(eye) = serde_json::from_value(studio.pose["eye"].clone())
                 {
@@ -929,7 +1003,7 @@ pub(in super::super) fn update(
             #[cfg(not(target_os = "macos"))]
             5 => "Ctrl+V paste  /  Ctrl+Z undo  /  Ctrl+Shift+Z redo".into(),
             _ if !studio.profiles.is_empty() => {
-                "Ctrl/Cmd+P profile  /  Free text sends pose + wall".into()
+                "Ctrl/Cmd+P profile  /  Sends pose + vicinity".into()
             }
             _ if studio.online => "F7 walk  /  Shift+F7 recall  /  /edit off to end".into(),
             _ => "F7 walk   /   Shift+F7 recall   /   F6 tools".into(),
@@ -962,12 +1036,6 @@ mod tests {
                 .unwrap()
                 .action,
             Some(Action::Building)
-        ));
-        assert!(matches!(
-            quick("Move the chair 50 cm to the left.", 0.)
-                .unwrap()
-                .action,
-            Some(Action::MoveChair { right_m: -0.5, .. })
         ));
     }
 
@@ -1005,13 +1073,8 @@ mod tests {
         .unwrap();
         let original = s.file.solids[n..].to_vec();
         assert_eq!(original.len(), 6);
-        perform(
-            &mut studio,
-            &mut s,
-            &mut map,
-            quick("move the chair 50 cm to the left", 0.).unwrap(),
-        )
-        .unwrap();
+        let movement = relative_move("move the chair 50 cm to the left", &s, eye, None).unwrap();
+        perform(&mut studio, &mut s, &mut map, movement).unwrap();
         for (old, new) in original.iter().zip(&s.file.solids[n..]) {
             assert!(
                 (Vec3::from_array(old.pos) - dir.cross(Vec3::Y) * 0.5).distance(new.pos.into())

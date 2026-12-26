@@ -109,7 +109,7 @@ class Bridge(socketserver.StreamRequestHandler):
                 "inspect",
                 "look",
                 "edit",
-                "undo",
+                "stage",
                 "clarify",
                 "tile",
                 "confirm",
@@ -207,9 +207,9 @@ def pin_view() -> dict:
 
 
 @app.tool()
-def inspect_selection() -> dict:
-    """Read pinned feet, eye, unit forward vector and hit in metres (Y up), solid and brief."""
-    return rpc("inspect")
+def inspect_selection(include_nearby: bool = False) -> dict:
+    """Read pinned pose, brief and timeline. Set include_nearby for up to 24 solids and 24 GLB anchors within 18 m. Pick movable solid indices from this selection only."""
+    return rpc("nearby" if include_nearby else "inspect")
 
 
 @app.tool()
@@ -222,52 +222,6 @@ async def wait_for_brief(timeout_seconds: int = 20) -> dict:
             return view
         await asyncio.sleep(0.4)
     return {"waiting": "No brief yet. Call again to keep listening."}
-
-
-@app.tool()
-def preview_wall(
-    selection: int,
-    material: Literal["brick", "concrete", "metal", "stone", "wood"] | None = None,
-    height_m: float | None = None,
-) -> dict:
-    """Change one pinned solid in memory. Height 0.25–12 metres keeps the base fixed."""
-    if height_m is not None and not 0.25 <= height_m <= 12:
-        return {"error": "Height must be between 0.25 and 12 metres"}
-    return rpc(
-        "edit", selection=selection, patch={"material": material, "height_m": height_m}
-    )
-
-
-@app.tool()
-def undo_preview(selection: int) -> dict:
-    """Undo the latest preview at this pin. Returns a fresh selection."""
-    return rpc("undo", selection=selection)
-
-
-@app.tool()
-def inspect_vicinity() -> dict:
-    """After pin_view, list up to 24 solids and 24 model anchors within 18 m of that camera. GLB models are read-only."""
-    return rpc("nearby")
-
-
-@app.tool()
-def preview_nearby(selection: int, kind: Literal["building", "chair"]) -> dict:
-    """Find a free location and outline a guardhouse or a chair. Confirm with confirm_preview."""
-    return rpc("edit", selection=selection, patch={"action": {"kind": kind}})
-
-
-@app.tool()
-def preview_move_chair(
-    selection: int, right_m: float, index: int | None = None
-) -> dict:
-    """Outline a sideways move relative to the pinned view. Left 50 cm is -0.5. Pass index to resolve ambiguity."""
-    if not 0.01 <= abs(right_m) <= 5:
-        return {"error": "Move by 1 cm to 5 m"}
-    return rpc(
-        "edit",
-        selection=selection,
-        patch={"action": {"kind": "move_chair", "index": index, "right_m": right_m}},
-    )
 
 
 @app.tool()
@@ -307,7 +261,7 @@ def prepare_wall_texture(selection: int, filename: str) -> dict:
 
 @app.tool()
 def confirm_preview(selection: int) -> dict:
-    """Apply the pending placement, move or wall tile. Online this immediately shares the change with everyone."""
+    """Apply the pending edit. Online this immediately shares the change with everyone."""
     return rpc("confirm", selection=selection)
 
 
@@ -368,37 +322,68 @@ class Part(BaseModel):
     yaw_deg: float = 0
 
 
-@app.tool()
-def preview_planting(selection: int, plant: Plant) -> dict:
-    """Thicken or reshape a pinned tree crown, or change soft plants on soil within 1.5 m."""
-    return rpc("edit", selection=selection, patch={"plant": plant})
+class Edit(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
 
-@app.tool()
-def preview_details(selection: int, parts: list[Part]) -> dict:
-    """Add 1–10 decorative parts. XYZ sizes and centre offsets from hit in metres, Y up. RGB integer. No collision."""
-    if not 1 <= len(parts) <= 10:
-        return {"error": "Use one to ten pieces"}
-    return rpc(
-        "edit",
-        selection=selection,
-        patch={"parts": [part.model_dump() for part in parts]},
+Material = Literal["wood", "brick", "concrete", "metal", "stone"]
+
+
+class Block(Edit):
+    center: list[float] = Field(min_length=3, max_length=3)
+    size: list[float] = Field(min_length=3, max_length=3)
+    material: Material
+    yaw_deg: float = 0
+
+
+class Create(Edit):
+    kind: Literal["create"]
+    boxes: list[Block] = Field(min_length=1, max_length=32)
+
+
+class Transform(Edit):
+    kind: Literal["transform"]
+    indices: list[int] = Field(min_length=1, max_length=32)
+    translation: list[float] = Field(
+        default_factory=lambda: [0.0, 0.0, 0.0], min_length=3, max_length=3
     )
+    camera_relative: bool = False
+    yaw_deg: float = 0
+    scale: float = Field(default=1, ge=0.1, le=4)
 
 
-class Nearby(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    kind: Literal["chair", "building"]
+class Surface(Edit):
+    kind: Literal["surface"]
+    material: Material | None = None
+    height_m: float | None = Field(default=None, ge=0.25, le=12)
 
 
-class Move(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    kind: Literal["move_chair"]
-    right_m: float = Field(ge=-5, le=5, allow_inf_nan=False)
+class Planting(Edit):
+    kind: Literal["planting"]
+    plant: Plant
+
+
+class Details(Edit):
+    kind: Literal["details"]
+    parts: list[Part] = Field(min_length=1, max_length=10)
+
+
+@app.tool()
+def preview_edit(
+    selection: int, edit: Create | Transform | Surface | Planting | Details
+) -> dict:
+    """Stage one reversible edit. Inspect nearby first. Create collision boxes at world XYZ centers in metres (Y up). Transform distinct movable solid indices together about their mean center. Translation is world XYZ or camera-relative [right,up,forward], limited to 12 m. Keep centers within 18 m. Surface changes the pinned wall. Planting and decorative details use the pinned hit, offsets in world axes. Use confirm_preview with the returned selection."""
+    if isinstance(edit, (Create, Transform)):
+        patch = {"action": edit.model_dump()}
+    else:
+        patch = edit.model_dump(exclude={"kind"}, exclude_none=True)
+    if not patch:
+        return {"error": "Specify a change"}
+    return rpc("stage", selection=selection, patch=patch)
 
 
 class Proposal(BaseModel):
-    action: Nearby | Move | None = None
+    action: Create | Transform | None = None
     plant: Plant | None = None
     parts: list[Part] | None = Field(default=None, min_length=1, max_length=10)
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -408,8 +393,10 @@ class Proposal(BaseModel):
 
 
 RULES = """You interpret a map designer's request at the pinned point. Choose exactly one operation.
-For a nearby building (single guardhouse) or chair return {"action":{"kind":"building"}} or {"action":{"kind":"chair"}}.
-For a chair move use {"action":{"kind":"move_chair","right_m":-0.5}} for 50 cm left, positive for right. These changes require confirmation.
+Design arbitrary solid groups using {"action":{"kind":"create","boxes":[{"center":[1,1,1],"size":[2,2,2],"material":"brick","yaw_deg":0}]}}.
+Use 1–32 boxes with absolute XYZ centers within 18 m, sizes 0.01–12 m. Y up. Derive the design from the requested object and surroundings.
+To change geometry select movable indices from vicinity. For example {"action":{"kind":"transform","indices":[2,5],"translation":[-0.5,0,0],"camera_relative":true,"yaw_deg":0,"scale":1}}.
+Use camera-relative right, up, forward or world XYZ. Include all relevant parts. Never invent IDs. Ask if ambiguous.
 On a trunk use plant set to leaves, lower_branches or wide_branches. On ground, lawn or bank use plant set to
 grass, tall_grass, ground_cover, fern, bush, shrub or hedge. This affects 1.5 metres.
 For visual props use {"parts":[{"shape":"box","offset":[0,0.5,0],"size":[1,1,1],"color":8355711,"texture":"wood","yaw_deg":0}]}.
@@ -439,7 +426,7 @@ def endpoint(base, api):
 
 
 def interpret(client, url, model, view):
-    body = json.dumps({k: view[k] for k in ("brief", "pose", "solid")})
+    body = json.dumps({k: view.get(k) for k in ("brief", "pose", "solid", "vicinity")})
     responses = url.endswith("/responses")
     if responses:
         payload = {"model": model, "instructions": RULES, "input": body, "store": False}
@@ -513,7 +500,7 @@ def run_provider(args):
         profile = Profile.model_validate(stored[name])
         url = endpoint(profile.base_url, profile.api)
         print(
-            f"{name} sends free text, camera pose and selected wall to {url} ({profile.model})."
+            f"{name} sends free text, camera pose, selected wall and nearby geometry to {url} ({profile.model})."
         )
         key = os.environ.get("FC_DESIGN_KEY_" + name.upper())
         if key is None:
@@ -530,6 +517,10 @@ def run_provider(args):
         view = inspect_selection()
         if not view.get("brief") or view["selection"] == last:
             continue
+        context = inspect_selection(include_nearby=True)
+        if context.get("selection") != view["selection"]:
+            continue
+        view = context
         last = view["selection"]
         url, model, headers = targets[view["profile"]]
         try:

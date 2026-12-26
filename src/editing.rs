@@ -11,12 +11,13 @@ use std::{
 };
 #[path = "vicinity.rs"]
 mod vicinity;
-pub use vicinity::{Action, Plan};
+pub use vicinity::{Action, Plan, movable};
 #[derive(Clone, Debug)]
 pub enum UndoEntry {
     Patch(usize, SolidData, Option<String>),
     Tile(usize, Option<String>),
-    Group(usize, usize, Vec<SolidData>),
+    Group(usize, usize),
+    Transform(Vec<(usize, SolidData)>),
     Detail(Vec3, usize, usize, Vec<(usize, String)>),
     Solid,
     Scenery,
@@ -158,8 +159,11 @@ impl EditorSession {
                 }
             }
             UndoEntry::Tile(i, old) => set_tile(&mut self.file, i, old),
-            UndoEntry::Group(i, n, old) => {
-                self.file.solids.splice(i..i + n, old);
+            UndoEntry::Group(i, _) => self.file.solids.truncate(i),
+            UndoEntry::Transform(old) => {
+                for (i, part) in old {
+                    self.file.solids[i] = part;
+                }
             }
             UndoEntry::Patch(i, old, tile) => {
                 self.file.solids[i] = old;
@@ -435,6 +439,17 @@ impl EditorSession {
     }
 }
 
+fn material_color(material: &str) -> Result<u32, String> {
+    Ok(match material {
+        "brick" => 0x8f4a35,
+        "concrete" => 0x909090,
+        "wood" => 0x6a4a32,
+        "metal" => 0x42484a,
+        "stone" => 0x999890,
+        _ => return Err("Use brick, concrete, wood, metal or stone".into()),
+    })
+}
+
 pub fn editable(s: &SolidData) -> bool {
     !s.collision_only
         && matches!(
@@ -469,14 +484,7 @@ impl EditorSession {
         let mut new = old.clone();
         let reset_tile = patch.material.is_some() && self.file.wall_tiles.contains_key(&i);
         if let Some(material) = patch.material {
-            new.color = match material.as_str() {
-                "brick" => 0x8f4a35,
-                "concrete" => 0x909090,
-                "wood" => 0x6a4a32,
-                "metal" => 0x42484a,
-                "stone" => 0x999890,
-                _ => return Err("Use brick, concrete, wood, metal or stone".into()),
-            };
+            new.color = material_color(&material)?;
             new.name = material;
         }
         if let Some(h) = patch.height_m {
@@ -548,6 +556,7 @@ fn set_tile(file: &mut MapFile, i: usize, value: Option<String>) {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Change {
+    updates: Vec<(usize, SolidData)>,
     group: Option<(usize, usize, Vec<SolidData>)>,
     tile: Option<(usize, Option<String>)>,
     solid: Option<(usize, SolidData)>,
@@ -561,6 +570,7 @@ struct Change {
 impl Change {
     fn capture(file: &MapFile, entry: &UndoEntry, reverse: bool) -> Result<Self, String> {
         let mut out = Self {
+            updates: vec![],
             group: None,
             tile: None,
             solid: None,
@@ -572,13 +582,14 @@ impl Change {
         };
         match entry {
             UndoEntry::Tile(i, _) => out.tile = Some((*i, file.wall_tiles.get(i).cloned())),
-            UndoEntry::Group(i, n, old) => {
-                let (remove, take) = if reverse {
-                    (*n, old.len())
-                } else {
-                    (old.len(), *n)
-                };
-                out.group = Some((*i, remove, file.solids[*i..*i + take].to_vec()))
+            UndoEntry::Group(i, n) => {
+                out.group = Some((*i, if reverse { *n } else { 0 }, file.solids[*i..].to_vec()))
+            }
+            UndoEntry::Transform(old) => {
+                out.updates = old
+                    .iter()
+                    .map(|(i, _)| (*i, file.solids[*i].clone()))
+                    .collect()
             }
             UndoEntry::Patch(i, ..) => {
                 out.solid = Some((*i, file.solids[*i].clone()));
@@ -634,6 +645,9 @@ impl Change {
                 return Err(bad());
             }
             file.solids.splice(i..i + remove, put);
+        }
+        for (i, s) in change.updates {
+            *file.solids.get_mut(i).ok_or_else(bad)? = s;
         }
         if let Some((i, solid)) = change.solid {
             *file.solids.get_mut(i).ok_or_else(bad)? = solid;
@@ -716,13 +730,19 @@ impl Timeline {
             if plan.site.distance(site) > 0.01 {
                 return Err("Object moved. Preview again.".into());
             }
-            let n = plan.parts.len();
-            let old = s
-                .file
-                .solids
-                .splice(plan.start..plan.start + plan.replace, plan.parts)
-                .collect();
-            s.history.push(UndoEntry::Group(plan.start, n, old));
+            if plan.indices.is_empty() {
+                s.history
+                    .push(UndoEntry::Group(plan.start, plan.parts.len()));
+                s.file.solids.extend(plan.parts);
+            } else {
+                let old = plan
+                    .indices
+                    .into_iter()
+                    .zip(plan.parts)
+                    .map(|(i, part)| (i, std::mem::replace(&mut s.file.solids[i], part)))
+                    .collect();
+                s.history.push(UndoEntry::Transform(old));
+            }
             s.file.to_range(s.level).map_err(|e| e.to_string())?
         } else {
             let hit = world
@@ -840,8 +860,8 @@ impl Live {
         } else {
             0..0
         };
-        if !affected.is_empty() && occupants.chain(std::iter::once(player.feet)).any(
-            |p|matches!(built.blocker(p,1.75),Some(crate::sim::Blocker::Solid(j,_)) if affected.contains(&j))
+        if (!affected.is_empty() || !change.updates.is_empty()) && occupants.chain(std::iter::once(player.feet)).any(
+            |p|matches!(built.blocker(p,1.75),Some(crate::sim::Blocker::Solid(j,_)) if affected.contains(&j)||change.updates.iter().any(|(i,_)|*i==j))
         ){return Err("That would block a player.".into())}
         let data = serde_json::to_vec(&change).map_err(|e| e.to_string())?;
         let layout = serde_json::to_vec(&s.file).map_err(|e| e.to_string())?;

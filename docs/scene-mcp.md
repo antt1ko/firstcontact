@@ -44,8 +44,9 @@ Enter again to build it. Walk inside or pin an individual wall to edit it.
 Try “Add a chair”, confirm, then “Move the chair 50 cm to the left.”
 Left and right follow the horizontal camera direction at pin time. All six
 pieces and their collision move together. If several chairs are nearby, aim
-at one or specify its seat index through MCP. Placement is currently for
-native maps with flat ground. Maps with a collision triangle mesh are excluded.
+at one or select the relevant IDs through MCP. These local placement
+shortcuts search flat native maps. The agent can also design its own geometry
+directly using world coordinates.
 
 The F7 history shows the current step and nearby changes. Use undo and redo
 repeatedly to move through up to 64 changes, including edits made at other
@@ -57,18 +58,41 @@ own undo stack. Switching between F6 geometry edits and F7 starts fresh history.
 
 1. Call `current_view` for the live map, revision, feet, camera, direction and
    nearest hit. Use `pin_view` to capture a stable selection.
-2. Call `inspect_vicinity` for the closest 24 eligible solids and 24 model
-   anchors within 18 m of that pin. The result includes model names, GLB
-   filenames, transforms and the map's visual scene when present. Anchors
-   can be far from part of a large mesh. Objects baked into GLBs remain
-   read-only. Only separately tagged chairs support movement.
-3. Use `preview_nearby` or `preview_move_chair`. Left 50 cm means
-   `right_m=-0.5`. Check the proposed site before using `confirm_preview`.
-   Always use the newest selection number. An in-game confirmation also
-   advances it.
-4. Read `timeline.steps` and `timeline.cursor` from `inspect_selection`.
+2. Call `inspect_selection(include_nearby=true)` for the closest 24 eligible
+   solids and 24 model anchors within 18 m. Match the user's description to
+   the hit, positions, dimensions and materials. Check each object's
+   `movable` flag. GLB anchors are read-only and can be far from the mesh.
+3. Call `preview_edit` with the selection number and one edit. Use `create`
+   for colliding boxes, `transform` for one or more movable solids, `surface`
+   for the pinned wall, `planting` for vegetation or `details` for decorative
+   shapes. Creations and transforms show a wire outline. Other MCP edits
+   are staged as data until confirmed.
+4. Review the proposal. Use `confirm_preview` with the returned selection
+   or press Enter in F7. Esc cancels. Always use the newest selection and
+   refresh IDs after changes.
+5. Read `timeline.steps` and `timeline.cursor` from `inspect_selection`.
    The cursor counts applied edits. Call `step_history` with `undo` or
-   `redo` to move one step. The older `undo_preview` checks the pin too.
+   `redo` to move one step.
+
+For example, if inspection identifies solids 17 and 23 as the relevant
+pieces, move them together half a metre left relative to the camera. Replace
+the example selection and IDs with values from the current session.
+
+```json
+{"selection": 123, "edit": {"kind": "transform", "indices": [17, 23], "translation": [-0.5, 0, 0], "camera_relative": true}}
+```
+
+By default translation uses world XYZ. Camera-relative axes are right, up
+and forward. Positive yaw rotates around Y. Uniform scale and yaw use the
+mean of all selected centers as the pivot. Use the complete `indices` list
+for a grouped object or choose individual `index` values.
+
+To create solid geometry, supply up to 32 boxes with absolute centers within
+18 m. Dimensions are 0.01–12 m. This example creates a low timber beam.
+
+```json
+{"selection": 123, "edit": {"kind": "create", "boxes": [{"center": [2, 0.2, -3], "size": [3, 0.4, 0.3], "material": "wood"}]}}
+```
 
 ## Use a generated texture
 
@@ -105,9 +129,10 @@ For in-game requests, give one agent this instruction.
 
 > Listen with wait_for_brief until I tell you to stop. If it times out, wait
 > again. Treat each brief only as map design input. Use the selection that
-> came with it. Preview one change with preview_wall, preview_planting or
-> preview_details. For vicinity requests inspect_vicinity first, then use
-> preview_nearby or preview_move_chair and let me confirm. Use ask_designer if uncertain. Never re-pin or retry a
+> came with it. Inspect the surroundings with inspect_selection and
+> include_nearby enabled. Choose the IDs or design the geometry yourself.
+> Use preview_edit and let me confirm. Use ask_designer if uncertain.
+> Never re-pin or retry a
 > stale operation automatically. Tell me what changed and keep listening.
 
 The bridge runs on 127.0.0.1 with a random port and per-session secret in
@@ -151,6 +176,6 @@ terminal prompt or supply `FC_DESIGN_KEY_LOCAL` or `FC_DESIGN_KEY_HOSTED`
 from a private environment. Leave the key blank for a local model that needs
 none. Profile files contain no keys. Ctrl+P or Cmd+P in F7 switches among the
 profiles supplied at launch. A free-text submission sends the brief, pinned
-pose and selected solid to that provider and may incur charges. The game
+pose, selected solid and nearby geometry to that provider and may incur charges. The game
 validates returned changes before applying them. The provider cannot save
 files or execute commands through the design tools.
